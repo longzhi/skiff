@@ -16,7 +16,7 @@ the project and its dependencies.
 | Goal | Meaning | Design target (not measured) |
 | --- | --- | --- |
 | Many | Develop and build many projects on one machine at the same time | Adding a project or a worktree costs only the code that is unique to it |
-| Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s at p95 from save to the first output of the new value, with compiling, linking and program start all counted. Today's toolchain measured 5.2 s on one project. |
+| Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s at p95 from save to the first output of the new value, with compiling, linking and program start all counted. Two cases are reported separately: the first run of a newly produced binary, and a rerun of the same binary. Today's toolchain measured 5 s or more on one project. |
 | Good | Simple architecture, correct results, usable without configuration | Accepts and rejects the same programs as rustc, with the same test results; existing projects need no changes |
 | Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory. Phase 1 acceptance: on the measured workload of 53 build directories, at least 12 GiB less disk with debugging intact. A target for the later phases is not set yet. |
 
@@ -38,9 +38,30 @@ the project and its dependencies.
 - Producing better optimised code than LLVM. Release builds keep using LLVM.
 - Embedded and WebAssembly targets, in the first phases.
 
+## What is measured and what is assumed
+
+Sharing external dependencies and the debug info policy are supported by
+measurement. The purpose-built store, the global scheduler and the new front end
+are assumptions. The sections below are written along that line. The numbers are
+in [measurements.md](measurements.md).
+
+| Design point | Status | Evidence |
+| --- | --- | --- |
+| Sharing external dependencies | Supported | A shared pool compiled 60% fewer dependency units; four worktrees reading one warm pool built in 7.1 s, all correct |
+| Deduplicating by object member | Supported | Object files of same-named libraries were identical in 26 of 26 pairs; 99.80% of local object bytes were identical after path remapping |
+| Dependencies without debug info, rebuilt on demand | Supported, at a cost | Build directory 26.8% smaller; 37 s before the first debugging session; superseded artifacts must be evicted |
+| Sharing local code | Wrong when keyed by build-unit identity | Four worktrees ran one another's program; needs keying by source content |
+| Global scheduler | Premise not confirmed | Two concurrent builds used 7.87 of 24 cores |
+| Function-level sharing of dependencies, for disk | Small | Candidate artifacts were 5.78 GiB |
+| Caching type checking per function | Not where the time is | Type checking took 0.16 s of a 5.6 s edit cycle |
+| Not rebuilding a downstream crate after an upstream body edit | Assumption, with supporting evidence | Moving the edited function into a small crate still rebuilt the whole test crate |
+| No new binary per edit | Assumption, with supporting evidence | The first run of a newly linked binary cost 0.9 s on macOS; a minimal test cost 0.34 s |
+| A new front end that agrees with rustc | Assumption, highest risk | The first review reproduced three counterexamples |
+| 0.2 s from save to result | Target | Today 5 s or more |
+
 ## Three rules
 
-The whole design follows from three rules.
+The whole design follows from three rules. They describe the final form. Phase 1 implements only the parts that measurement supports.
 
 1. **All state lives in the store.** Every analysis result and artifact is kept
    in one content-addressed, immutable, machine-wide store. Processes own no
@@ -63,6 +84,9 @@ Three consequences:
 - Adding a project adds only the work and storage that are unique to it.
 
 ## Architecture
+
+The diagram shows the final form. Phase 1 builds only the sharing of external
+dependencies; the scheduler and the purpose-built store in it are assumptions.
 
 ```mermaid
 flowchart TB
@@ -93,76 +117,73 @@ by priority and budget. Workers read existing results from the store and write
 new ones back. When a worker meets something Skiff does not support, it passes
 the request to the official toolchain.
 
-## The store
+## Sharing and the store
 
-The store is the only state on the machine. All projects and all worktrees share it.
+Sharing comes in two steps. Sharing external dependencies on the official
+toolchain is supported by measurement. The purpose-built content-addressed store
+is a later assumption.
 
-### Content addressing
+### What measurement supports
 
-The key of an object is the hash of all its inputs: source content, compiler
-options, target platform and engine version. Equal keys mean equal content, so an
-object is never modified after it is written.
+- **External dependencies can be shared safely.** Two repositories and two extra
+  worktrees sharing a build directory compiled 60.36% fewer dependency units.
+  An independent repository hit 41.80%, an extra worktree at the same commit
+  100%. It works on the stable toolchain.
+- **Local packages cannot be shared by build-unit identity.** A local package has
+  the same identity in every worktree. With different source the artifacts
+  overwrite one another, and a successful build runs another tree's program.
+- **Deduplication belongs at the level of object members.** Libraries with the
+  same name and different bytes had identical object files and differed only in
+  metadata. Comparing whole libraries misses nearly all of the opportunity.
+- **Reusing a whole library requires its metadata identity.** Swapping same-named
+  libraries fails with E0460.
+- **Paths must be remapped consistently.** Paths of the build directory enter the
+  metadata and propagate to dependents. With one mapping, whole dependency
+  libraries were byte-identical.
+- **A quota with eviction is required.** Existing tools never clean up, and
+  restoring debug info on demand keeps two sets of artifacts.
 
-The granularity is the function, not the crate. When two projects enable
-different features, or use a different version of some downstream dependency,
-the functions that are not affected still hit.
+### Phase 1
 
-### Deciding reuse
+1. External dependencies live in one read-only pool per machine. Each tree has a
+   private build directory for its local packages and incremental state. In the
+   prototype measured, four worktrees built concurrently in 7.1 s without an
+   outer lock, each printed its own value, and every dependency unit was a hit.
+2. All builds use the same path remapping.
+3. Disk has a hard quota. The least recently used artifacts are evicted. Any
+   artifact can be rebuilt, so eviction affects speed only.
+4. Dependencies are built without debug info. Debugging rebuilds the packages
+   involved, and the superseded set is evicted.
 
-Whether a cached result can be reused depends on every input that the query
-which produced it actually read. It does not depend on a boundary between
-"interface" and "implementation" drawn in advance.
+Cargo has no public setting that separates the build directory for local and
+external packages, so phase 1 provides that separation itself. Not yet verified:
+several builds missing the same unit in a cold pool at the same time, and how
+that unit is built once and published atomically.
 
-- **Record inputs per query.** Each query records every input it read and that
-  input's hash. The result is reused only if none of them changed.
-- **Items inside function bodies are items.** A function body can define an
-  `impl`, and an `impl` is global. A function body cannot be treated as an
-  implementation detail as a whole.
-- **Record negative results.** Method lookup depends on the set of candidate
-  impls. "There was no other candidate at the time" is an input too.
-- **Cache type checking and code generation separately.** They read different
-  inputs and can hit independently.
-- **Optimisation facts are inputs.** In release builds, the machine code of a
-  caller can depend on optimisation facts about a callee that was not inlined.
+### Assumption: a purpose-built content-addressed store
 
-In development builds, the machine code of a caller usually reads only the
-signature of the callee and the layout of the types involved. Editing one
-function body therefore usually invalidates only that function's machine code.
-This is an outcome of recording inputs, not a rule fixed in advance.
+What follows is the final form. None of it has been verified. Measurement shows
+it does little for dependency disk space, so whether it is worth building depends
+on whether it shortens the edit cycle.
 
-### Lock-free and crash-safe
-
-- An object is written to a temporary file and then renamed atomically. Two
-  processes writing the same key write the same content, so no lock is needed.
-- The current state of a project is a root pointer to a set of objects. Updating
-  it is one atomic switch.
-- A process can be killed at any moment and the store stays consistent. At most
-  the object being written is lost.
-
-### Quota and eviction
-
-Disk use has a hard limit. When it is reached, the least recently used objects
-are evicted. Any object can be regenerated from source, so eviction affects
-speed, never correctness.
-
-### Memory mapping
-
-Objects can be memory-mapped and read without deserialisation. Processes that map
-the same file share the same physical memory, so the engine's resident memory is
-a reclaimable cache.
-
-### Incremental correctness
-
-The worst incremental-compilation bug is a stale result used without an error.
-Three rules guard against it:
-
-- A query is a pure function and can read inputs only through recorded
-  interfaces. Dependencies are recorded by those interfaces automatically, not
-  declared by hand, so code that forgets one cannot be written.
-- Equal inputs must produce byte-identical output, independent of parallelism and
-  execution order.
-- When idle, the engine recomputes randomly chosen cached objects and compares
-  them. A difference is reported as an engine bug.
+- **Content addressing.** The key of an object is the hash of all its inputs, and
+  an object is never modified once written. The granularity is the function, not
+  the crate. Local code is keyed by source content, which is what makes sharing
+  between worktrees safe.
+- **Reuse decided from recorded query inputs.** A result is reused only if every
+  input its query read is unchanged. An `impl` inside a function body is an item.
+  "There was no other candidate" is an input. Type checking and code generation
+  are cached separately. In release builds, optimisation facts about a callee
+  that was not inlined are inputs.
+- **Lock-free and crash-safe.** Objects are written to a temporary file and
+  renamed atomically. A project's state is a root pointer switched atomically. A
+  process can be killed at any time. This is what removes the serial lock of a
+  shared build directory.
+- **Memory mapping.** Objects are read without deserialisation, and processes
+  that map the same file share physical memory.
+- **Incremental correctness.** Queries are pure and read inputs only through
+  recorded interfaces. Equal inputs give byte-identical output. Idle time is
+  used to recompute random cache entries and compare.
 
 ## Front end
 
@@ -370,14 +391,46 @@ compiler. The engine does not speed up C compilation. It only guarantees that
 the same input is compiled once per machine. C object files go into the store
 and are linked from each program's manifest like any other object file.
 
-## Many projects: the scheduler
+## Many projects
 
-The scheduler is one lightweight process per machine. Its job is to let many
-projects work at once without dragging one another down.
+The main waste with many projects on one machine is repeated compilation, and
+measurement supports that. The CPU contention a global scheduler would solve did
+not appear on the machine measured.
 
-### Global queue and priorities
+### What measurement supports
 
-The tasks of all projects enter one queue, and CPU is assigned by priority.
+- **Repeated compilation is the largest waste.** 58.6% of dependency artifacts on
+  disk were extra copies of an existing build unit.
+- **Worktrees of one repository are the largest opportunity.** 72% of the
+  duplication across build directories was inside one repository. An extra
+  worktree at the same commit hit every dependency unit and built in 0.2 s
+  instead of 34 s. Several AI agents working in parallel, each in its own
+  worktree, is exactly this situation.
+- **Concurrent builds did not saturate the CPU.** Two projects built at once used
+  7.87 of 24 cores and finished 1.52 times faster than in sequence.
+- **Concurrency slows each response.** With four worktrees edited at once, the
+  p50 from save to result rose from 5.2 s to 6.5 s.
+- **Builds sharing one build directory run one at a time.** One compiles while
+  the others wait for the lock. A read-only pool with private build directories
+  does not have this problem.
+
+### Sharing local code between worktrees
+
+By default the artifacts of the same local source in two worktrees differ,
+because they embed each worktree's absolute path. With paths remapped, 99.80% of
+the local object bytes were identical.
+
+Local code can therefore be shared between worktrees on two conditions: no
+absolute paths in the artifacts, and keys derived from source content instead of
+build-unit identity. Cargo does not offer the second, so this comes after phase 1.
+
+### Assumption: a global scheduler
+
+The scheduler is one lightweight process per machine that assigns CPU and memory
+to the tasks of all projects by priority and budget. Its premise is that
+concurrent builds fill the CPU. That did not happen on the 24-core machine
+measured. Its value has to be measured on smaller machines and with more
+concurrent builds before it is built.
 
 | Priority | Task | Constraint |
 | --- | --- | --- |
@@ -386,60 +439,24 @@ The tasks of all projects enter one queue, and CPU is assigned by priority.
 | 3 | Background full check of the workspace | Uses only what the budget leaves over |
 | 4 | Idle spot-checks of the cache | Leftover budget only; paused on battery |
 
-### Single flight
-
-When two tasks need the same object, it is computed once and the other task
-waits for the result. The most common case is two projects using the same
-dependency for the first time at the same moment.
-
-### Machine-wide memory budget
-
-The scheduler decides from the budget how many workers run at once. Shared
-objects are memory-mapped and take physical memory once. A dependency used by
-ten projects is in memory once.
-
-### Worktrees
-
-Worktrees of one repository differ only in the functions that were changed.
-Everything else is shared. Several AI agents working in parallel, each in its
-own worktree, is exactly this situation.
-
-On the one machine measured so far, 72% of the byte-identical duplication across
-build directories was between build directories of the same repository. This is
-the largest confirmed opportunity.
-
-A small test (cargo 1.97, Linux, one tiny package) showed what it takes to share
-a workspace's own code as well. By default the artifacts of the same local
-source in two worktrees have the same file name and different content, because
-they embed each worktree's absolute path. With the path prefix remapped, the
-object code is byte-identical. With incremental compilation also turned off, the
-whole library file is byte-identical. Dependencies need none of this: the same
-registry dependency built in two repositories was byte-identical as is.
-
-Local code can therefore be shared between worktrees if its artifacts embed no
-absolute paths and the store addresses object code rather than archive files.
-Both measurements are in [measurements.md](measurements.md).
-
-### The scheduler itself
-
-The scheduler holds no state that cannot be recovered. If it crashes it
-restarts, workers carry on, and the store is unaffected.
+- **Single flight.** When two tasks need the same object it is computed once,
+  without making whole builds wait as a shared build directory does.
+- **Machine-wide memory budget.** The budget decides how many workers run. Shared
+  objects are memory-mapped and take physical memory once.
+- **Recoverable.** The scheduler holds no state that cannot be recovered.
 
 ### Limits
 
-Projects on different toolchain versions or target platforms share fewer objects.
+Projects on different toolchain versions or target platforms share less. In the
+sample measured, half of the extra build units came from different profiles and
+a fifth from different toolchain versions.
 
-The premise that concurrent builds fight over CPU was not confirmed on the
-machine measured: two projects built at once used 7.87 of 24 cores. The global
-queue matters on smaller machines and with more concurrent builds, and its value
-is unproven until measured there.
-
-### Difference from Cargo's plan
+### Relation to Cargo's plan
 
 Cargo's [cross-workspace cache goal](https://goals.rust-lang.org/2026/cargo-cross-workspace-cache.html)
-shares at build-unit granularity, plans a nightly experiment in 2026, and in its
-first version covers only crates without build scripts or proc macros. Skiff
-shares at function granularity and covers build-script output.
+plans an automatic cross-workspace artifact cache. As of 2026-12-08 the nightly
+had no switch for it. When it becomes available it should be measured and
+preferred over anything Skiff provides for the same purpose.
 
 ## Tests
 
@@ -628,10 +645,9 @@ Every performance figure in this document is a design target. None has been meas
   and on the workspace's own code, and neither has been measured.
 - How should the superseded artifacts be evicted when debug info is restored
   for a dependency? Without eviction the variant uses more disk than full debug info.
-- Can macro expansion be skipped after an edit that does not touch a macro's
-  input? It is the largest single item in the compiler for the edit measured.
-- What takes 0.94 s between starting the test program and reading its output?
-  It is outside the compiler and nearly five times the 0.2 s target.
+- Does the official Relink Don't Rebuild work avoid rebuilding a downstream crate after an upstream body edit? If it does, that part should be used, not rebuilt.
+- Can the first-run cost of a new binary on macOS be removed, for example with the developer tools exemption, or avoided by loading changes into a resident process?
+- When several builds miss the same unit in a cold pool at once, how is it built once and published atomically?
 - Is running four worktrees' programs from one shared build directory a
   supported use of Cargo, and should the wrong-program result be reported upstream?
 - Which targets can safely share a dynamic image? The rule is not yet defined.
@@ -651,7 +667,7 @@ The roadmap has five phases. Progress is decided by gates, not dates.
 flowchart TB
     p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
     g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
-    p1["Phase 1: sharing on the official toolchain<br/>share external dependencies only, through Cargo's build directory;<br/>quota and eviction, path remapping, debug info policy"]
+    p1["Phase 1: sharing on the official toolchain<br/>one read-only pool of external dependencies, private build directories;<br/>quota and eviction, path remapping, debug info policy"]
     g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact;<br/>four worktrees with different edits each run their own value"}
     p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
     g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
@@ -661,28 +677,30 @@ flowchart TB
     p0 --> g0 --> p1 --> g1 --> p2 --> g2 --> p3 --> g3 --> p4
 ```
 
-Phase 1 does not write its own store. Measured on the host, Cargo's shared
-build directory already compiles 60% fewer dependency units across two
-repositories and two extra worktrees, with every unit of an extra worktree
-reused. Phase 1 builds on it and adds what it lacks: a disk quota with eviction,
-consistent path remapping so that artifacts do not depend on where they were
-built, and a debug info policy. Sharing is limited to external dependencies. A shared build directory is safe
-only for content that is the same in every tree: four worktrees with different
-local source all built successfully and then ran one another's program,
-because a local package has the same build-unit identity in every worktree.
-Local packages therefore stay per worktree until they can be keyed by source
-content. Builds that share a build directory also run one at a time, waiting on
-its lock. Sharing works on the stable toolchain.
+Phase 1 does not write its own store. External dependencies live in one
+read-only pool per machine and every tree keeps a private build directory; see
+"Sharing and the store". If a gate is not passed, work stops for a reassessment
+instead of continuing.
 
-The later phases are justified by one measurement: 5.6 s from saving a change to
-seeing its result. About 4.1 s of it is the compiler rebuilding one test crate,
-0.94 s passes between starting the test and reading its output, and linking is
-0.33 s. Inside the compiler the largest single item is macro expansion at about
-1.45 s; type checking is 0.16 s. The first thing the later phases must do is
-therefore to stop redoing work an edit did not affect, macro expansion first,
-and to remove fixed per-invocation costs with a resident engine. Caching type
-checking per function is not where the time is. If a gate
-is not passed, work stops for a reassessment instead of continuing.
+The later phases are justified by the edit cycle: 5 s or more from saving a
+change to seeing its result. Three measurements say where to look.
+
+- **The downstream crate is rebuilt whole.** About 4.1 s is the compiler
+  rebuilding one test crate. Moving the edited function into a small crate of
+  its own did not help: the test crate was still rebuilt. Linking is 0.33 s and
+  a faster linker was slower. Type checking is 0.16 s.
+- **A new binary is expensive to start.** On macOS the first run of a newly
+  linked binary cost 0.9 s before any application code ran, and 5 ms on the
+  second run. A minimal test cost 0.34 s. While every edit produces a new binary
+  to start, 0.2 s is out of reach on that machine.
+- **Macro expansion was a property of the project.** Its largest part was one
+  1.64 MiB file included 76 times. The compiler's proc-macro cache recovered
+  0.1 s. It is not a general lever.
+
+The later phases therefore have to avoid rebuilding a downstream crate after an
+edit that does not change what it sees, and avoid starting a new binary per
+edit. Whether the official Relink Don't Rebuild work already delivers the first
+must be measured before Skiff builds it.
 
 ### Measuring phase 0
 
