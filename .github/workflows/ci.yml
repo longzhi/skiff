@@ -23,7 +23,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
       - name: Python scripts compile
-        run: python3 -m py_compile tools/skiff_scan.py acceptance/run.py
+        run: python3 -m py_compile tools/skiff_scan.py tools/external_pool.py acceptance/run.py acceptance/cases/05-pool-publish/crash.py
       - name: Acceptance cases, clean builds
         run: python3 acceptance/run.py --mode clean
       - name: Acceptance cases, cached builds

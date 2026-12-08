@@ -66,3 +66,5 @@ so it keeps passing if a later Cargo changes this behaviour.
 4. Write `case.json` with `title`, `why`, `requires`, `run_in` and `steps`.
 5. Run `python3 acceptance/run.py --record --case NN` with the official
    toolchain, check the recorded result by eye, and commit `expected.json`.
+
+Case 05 exercises process-kill recovery for the [external dependency pool prototype](../docs/external-pool-prototype.md). Run it separately with the documented nightly.
