@@ -33,7 +33,7 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
 | Artifacts embed the writer's build path | Every pooled build uses Cargo's `trim-paths = "all"` |
-| Dependencies carry full debug info | External packages are built without it; `--debug-deps` restores it for named packages or all, in a sub-pool of its own seeded from the one without |
+| Dependencies carry full debug info | External packages are built without it; `--debug-deps` builds named packages, or all, with full debug info, in a sub-pool of its own seeded from the one without |
 
 ## Debugging
 
@@ -45,17 +45,18 @@ directory.
 
 ## Checked
 
-`acceptance.py` runs 39 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 42 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
-Cargo), a second lockfile, quota eviction, no build paths in libraries, and debug info
-for dependencies on request.
+Cargo), a second lockfile, quota eviction, no build paths in libraries, debug info
+for dependencies on request, and values read in gdb or LLDB (skipped where
+neither is installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 39 of 39 |
-| macOS, Cargo 1.102.0-nightly | 26 of 26 at commit 2a94f97; the 13 newer checks have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 42 of 42 |
+| macOS, Cargo 1.102.0-nightly | 33 of 39 at commit 09c060e, stopping at the path check; the two defects behind it are fixed since and not rerun there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -67,7 +68,8 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 
 - Power loss, and a writer killed while sealing.
 - More than one project sharing a machine-wide pool under a quota.
-- Path trimming and the debug choice on macOS, on a real project, and with LLDB.
+- Path trimming on macOS: it was not applied in the one host run so far.
+- Reading variables in LLDB on macOS, in local code and in dependencies.
 - The 12 GiB acceptance figure on the measured workload.
 
 ## Known limits
@@ -80,6 +82,7 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until
   the quota evicts it.
-- Path trimming needs Cargo's unstable `trim-paths`; without it the tool warns
-  and builds with paths embedded.
+- Path trimming needs Cargo's `trim-paths`. The tool finds out with a probe
+  build, once per Cargo version; without it the tool warns and builds with
+  paths embedded.
 - Requires the per-unit build layout, which is nightly-only today.

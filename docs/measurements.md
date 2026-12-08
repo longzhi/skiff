@@ -656,6 +656,68 @@ source until given the worktree with `directory`.
 - One generated project on Linux. The host, a real project and LLDB are not
   covered.
 
+## 2026-12-08: the path and debug policy on the host, at commit 09c060e
+
+macOS 27.0.1, Apple M2 Ultra, APFS, an ordinary user, cargo and rustc
+1.102.0-nightly without `RUSTC_BOOTSTRAP`, Apple LLDB 2103. Tool unmodified.
+Single runs. Project A in four worktrees at one commit, with a small local path
+dependency added whose return value differs per tree.
+
+**Two defects in the tool at that commit.**
+
+- *Path trimming was not applied.* The tool looked for `trim-paths` in
+  `cargo -Z help`. This nightly does not list it, yet accepts
+  `--config 'profile.dev.trim-paths="all"'` and then passes
+  `--remap-path-prefix` to rustc. Every run printed the tool's warning and built
+  with paths embedded. Of 7,302 `.rlib`, `.rmeta` and `.o` files under the pool
+  root, 6,195 contained a worktree path and 7 a pool path.
+- *`--debug-deps` did not give variables.* The named packages inherited the
+  project's debug level, which on this nightly was `line-tables-only` for a
+  minimal dev build. In three dependencies LLDB hit the breakpoints and showed
+  the right source lines, and reported no variable information.
+
+`phase1/acceptance.py` passed 33 of 39 and stopped at the path check. Continued
+past failures it passed 36 of 39; the other two failures searched for the ELF
+section name `.debug_info`, which Mach-O spells differently.
+
+**Sharing still held.** Dependencies were built without debug info.
+
+| Step | Wall time | Result |
+| --- | --- | --- |
+| Empty pool, four concurrent builds | 47.409 s | One writer, 371 units; three readers at 371 of 371 |
+| Warm pool, four concurrent builds | 1.145 s | Four readers; external and local units all fresh |
+| Tree 0 runs `test --no-run` | 32.307 s | Writer; 330 of 372 reused |
+| Trees 1 to 3 build again | 1.010 s | Readers; 371 of 371 external and 4 of 4 local units fresh |
+
+The four programs printed 40, 41, 42, 43. No fallback to a private build.
+
+| Disk, APFS exclusive bytes | Total | Shared units | Private directories |
+| --- | --- | --- | --- |
+| Four separate target directories (earlier run) | 7.793 GiB | | |
+| Pool, dependencies with debug info (earlier run) | 4.554 GiB | 1.584 GiB | 2.970 GiB |
+| Pool, dependencies without debug info | 3.750 GiB | 0.808 GiB | 2.941 GiB |
+
+**Debugger.** With the default, LLDB started in the worktree root stopped in a
+local function at the right line, stepped, and showed the caller correctly;
+local variables were not readable. Whether plain Cargo gives variables for the
+same project on this nightly was not checked, so this is not attributed to the
+tool. `--debug-deps` for three dependencies took 27.140 s, reused 320 of 371
+units from the default sub-pool and added 0.735 GiB. Going back to the default
+took 0.608 s with nothing rebuilt.
+
+### What it shows
+
+- **Dropping dependency debug info halved the shared part and left the private
+  directories as they were** (2.970 to 2.941 GiB). The large drop in private
+  directories seen on Linux did not appear on macOS. The private directories
+  are 78% of the pool root here.
+- The 12 GiB figure is still not measured. Under the assumption that some share
+  of the 190.755 GiB behaves like these four worktrees, about 12% of it would
+  have to; that share has not been measured.
+- Both defects are fixed after this run: trimming is detected by a probe build,
+  and `--debug-deps` gives the named packages full debug info. The fixes have
+  been run on Linux only.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

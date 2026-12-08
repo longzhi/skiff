@@ -40,11 +40,13 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
 LAYOUT_FLAG = "build-dir-new-layout"
 TRIM_FLAG = "trim-paths"
+TRIM_POLICY = 'profile.dev.trim-paths="all"'
 POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
 PRIVATE_ONLY_ARGS = ("--release", "-r", "--profile", "--target", "--target-dir",
                      "--config", "--manifest-path", "--message-format", "-Z")
@@ -127,14 +129,47 @@ def split_command(command):
     return command
 
 
-def inputs(cargo, project, debug_deps):
+def trim_flags(cargo, cargo_version, root):
+    """Return the Cargo flags that make trim-paths take effect, or None if
+    this Cargo cannot trim paths. `cargo -Z help` is no guide: a Cargo can
+    accept the profile setting without listing the flag. So build an empty
+    package and look for the remapping in the compiler's arguments. The
+    answer is kept per Cargo version."""
+    ident = cargo_version + "|" + os.environ.get("RUSTC_BOOTSTRAP", "")
+    cache = root / "probes" / (hashlib.sha256(ident.encode()).hexdigest()[:16] + ".json")
+    if cache.is_file():
+        return json.loads(cache.read_text())
+    found = None
+    with tempfile.TemporaryDirectory(prefix="skiff-probe-") as tmp:
+        tmp = Path(tmp)
+        (tmp / "src").mkdir()
+        (tmp / "src" / "lib.rs").write_text("")
+        (tmp / "Cargo.toml").write_text(
+            '[package]\nname="skiff-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CARGO_BUILD_")}
+        for extra in ([], ["-Z" + TRIM_FLAG]):
+            proc = subprocess.run(
+                [cargo, *extra, "check", "--offline", "-v", "--config", TRIM_POLICY],
+                cwd=tmp, capture_output=True, text=True,
+                env=dict(env, CARGO_TARGET_DIR=str(tmp / ("target-%d" % len(extra)))))
+            if proc.returncode == 0 and "--remap-path-prefix" in proc.stderr:
+                found = extra
+                break
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    partial = cache.with_name(cache.name + "." + uuid.uuid4().hex)
+    partial.write_text(json.dumps(found))
+    os.replace(partial, cache)
+    return found
+
+
+def inputs(cargo, project, debug_deps, root):
     """Return (key, external package ids -> names, extra cargo flags, policy).
 
     The policy is a list of --config arguments, the same for every worktree:
     paths are trimmed so that no artifact embeds a worktree or build
     directory, and external packages are built without debug info unless
-    debug_deps names them (or is "all"). Local packages keep the project's
-    own debug setting. The policy is part of the key, so each debug choice
+    debug_deps names them (or is "all"), which gives those full debug info.
+    Local packages keep the project's own debug setting. The policy is part of the key, so each debug choice
     has its own sub-pool and the quota evicts the ones no longer used."""
     cargo_version = version(cargo, "-V")
     unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
@@ -158,9 +193,10 @@ def inputs(cargo, project, debug_deps):
     packages = {p["id"]: p["name"] for p in meta["packages"]
                 if p["source"] is not None and p["name"] not in local}
     policy = []
-    if "-Z " + TRIM_FLAG in unstable_help:
-        flags.append("-Z" + TRIM_FLAG)
-        policy.append('profile.dev.trim-paths="all"')
+    trim = trim_flags(cargo, cargo_version, root)
+    if trim is not None:
+        flags += trim
+        policy.append(TRIM_POLICY)
     else:
         log("this Cargo cannot trim paths; artifacts will embed build paths")
     wanted = set(filter(None, debug_deps.split(",")))
@@ -168,11 +204,13 @@ def inputs(cargo, project, debug_deps):
     if unknown:
         raise SystemExit("skiff-pool: --debug-deps: not an external package: "
                          + ", ".join(sorted(unknown)))
-    if "all" not in wanted:
-        policy += ["profile.dev.package.%s.debug=false" % name
-                   for name in sorted(set(packages.values()) - wanted)]
+    # Full debug info for the packages asked for, whatever level the project
+    # uses for itself: the point of asking is to inspect values in them.
+    policy += ["profile.dev.package.%s.debug=%s" % (
+                   name, str("all" in wanted or name in wanted).lower())
+               for name in sorted(set(packages.values()))]
     key = {
-        "format": 3,
+        "format": 4,
         "cargo": cargo_version,
         "rustc": compiler,
         "lock": digest(Path(meta["workspace_root"]) / "Cargo.lock"),
@@ -405,7 +443,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy = inputs(cargo, project, debug_deps)
+    key, packages, flags, policy = inputs(cargo, project, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"

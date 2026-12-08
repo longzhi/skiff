@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,9 @@ def write(root, name, text):
 def external(root, name, value):
     dep = root / name
     write(dep, "Cargo.toml", PACKAGE % name)
-    write(dep, "src/lib.rs", "pub fn base() -> u32 { %d }\n" % value)
+    write(dep, "src/lib.rs", "pub fn base() -> u32 { %s_echo(%d) }\n"
+          "#[inline(never)] pub fn %s_echo(value: u32) -> u32 { value }\n"
+          % (name[-3:], value, name[-3:]))
     write(dep, "build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n')
     git(dep, "init", "-q")
     commit(dep)
@@ -49,9 +52,10 @@ def fixture(root):
     src = root / "source"
     write(src, "Cargo.toml", PACKAGE % "fixture-app"
           + '[dependencies]\nfixture-private={path="private"}\nfixture-ext={git="%s"}\n' % ext
-          + '[dev-dependencies]\nfixture-dev={git="%s"}\n' % dev)
+          + '[dev-dependencies]\nfixture-dev={git="%s"}\n' % dev
+          + '[profile.dev]\ndebug="full"\n')
     write(src, "private/Cargo.toml", PACKAGE % "fixture-private")
-    write(src, "private/src/lib.rs", "pub fn offset() -> u32 { 0 }\n")
+    offset(src, 0)
     write(src, "src/main.rs",
           'fn main() { println!("{}", fixture_ext::base() + fixture_private::offset()); }\n'
           "#[test] fn dev() { assert_eq!(fixture_dev::base(), 7); }\n")
@@ -65,7 +69,8 @@ def fixture(root):
 
 
 def offset(tree, value):
-    write(tree, "private/src/lib.rs", "pub fn offset() -> u32 { %s }\n" % value)
+    write(tree, "private/src/lib.rs", "pub fn offset() -> u32 { shift(%s) }\n"
+          "#[inline(never)] pub fn shift(amount: u32) -> u32 { amount }\n" % value)
 
 
 def pool_run(pool, tree, *command, extra=(), hook=None, group=False):
@@ -86,6 +91,22 @@ def pool_run(pool, tree, *command, extra=(), hook=None, group=False):
     row = json.loads(report.read_text()) if report.exists() else {}
     row.update(exit=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
     return row
+
+
+def inspect(tree, program, function, variable):
+    """Stop the program in the function with a debugger started in the
+    worktree root and return what it prints for the variable, or None if
+    this machine has no debugger."""
+    if shutil.which("lldb") and (sys.platform == "darwin" or not shutil.which("gdb")):
+        cmd = ["lldb", "-b", "-o", "breakpoint set -n " + function.split("::")[-1], "-o", "run",
+               "-o", "frame variable " + variable, str(program)]
+    elif shutil.which("gdb"):
+        cmd = ["gdb", "-q", "-batch", "-ex", "break " + function, "-ex", "run",
+               "-ex", "print " + variable, str(program)]
+    else:
+        return None
+    proc = subprocess.run(cmd, cwd=tree, capture_output=True, text=True, timeout=120)
+    return proc.stdout + proc.stderr
 
 
 def check(condition, text, rows=None):
@@ -202,18 +223,31 @@ def main():
     check(artifacts(row) and private
           and not mentions(artifacts(row) + private, os.fsencode(root)),
           "no pooled or local library embeds a worktree or build directory path", row)
-    check(not mentions(artifacts(row), b".debug_info") and mentions(private, b".debug_info"),
+    # ELF names the section .debug_info and Mach-O __debug_info.
+    check(not mentions(artifacts(row), b"debug_info") and mentions(private, b"debug_info"),
           "external packages carry no debug info, local packages keep theirs", row)
     plain = row["pool"]
     row = pool_run(pool, trees[0], "test", extra=["--debug-deps", "fixture-dev"])
     check(row["exit"] == 0 and row["role"] == "writer" and row["pool"] != plain
-          and "test dev ... ok" in row["stdout"] and mentions(artifacts(row), b".debug_info"),
+          and "test dev ... ok" in row["stdout"] and mentions(artifacts(row), b"debug_info"),
           "debug info for a named external package is built in its own sub-pool", row)
     check(row.get("seeded_from") == plain and 0 < row["fresh"] < row["external"],
           "which reuses the unaffected units of the sub-pool without it", row)
     row = pool_run(pool, trees[0], "run")
     check(row["role"] == "reader" and row["pool"] == plain and row["local"] == row["local_fresh"],
           "going back reads the sub-pool without debug info and rebuilds nothing", row)
+    program = Path(row["target"]) / "debug" / "fixture-app"
+    seen = inspect(trees[0], program, "fixture_private::shift", "amount")
+    if seen is None:
+        print("skip no gdb or lldb here: values in the debugger are not checked")
+    else:
+        check("= 3" in seen, "a debugger reads a value in local code", seen)
+        check("= 40" not in inspect(trees[0], program, "fixture_ext::ext_echo", "value"),
+              "and none in an external package by default")
+        row = pool_run(pool, trees[0], "build", extra=["--debug-deps", "fixture-ext"])
+        seen = inspect(trees[0], program, "fixture_ext::ext_echo", "value")
+        check(row["exit"] == 0 and "= 40" in seen,
+              "and one in an external package built with --debug-deps", seen)
     row = pool_run(pool, trees[0], "run", extra=["--debug-deps", "nonsense"])
     check(row["exit"] != 0 and "not an external package" in row["stderr"],
           "an unknown package name is refused", row)
