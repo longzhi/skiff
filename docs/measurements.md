@@ -889,6 +889,77 @@ through the pool's current generation, stale ones are repaired by any run, and
 emptying a private directory keeps its links. The fixture's dependencies now
 include generated code. Not yet rerun on the host.
 
+## 2026-12-08: two lockfiles of project A on the host, and the pool key
+
+Reported by the host operator at commit e294ffd. macOS on arm64 (M2 Ultra),
+stable Cargo and rustc 1.98.0 with `RUSTC_BOOTSTRAP=1`, ordinary user. Trees,
+plain targets and the pool on one APFS volume in memory, so the times are not
+comparable with earlier ones on SSD. All times are single runs.
+`acceptance.py` passed 54 of 54 there.
+
+Two adjacent commits of project A in two worktrees. Lockfile X has 259
+packages, lockfile Y 273: Y adds 14 registry packages and changes none. No git
+dependencies. Tool with `--experimental-unit-sharing`.
+
+| Step | Tree | Wall | Role | External fresh |
+| --- | --- | --- | --- | --- |
+| First `build` | X | 13.6 s | writer | 0 of 227 |
+| First `build` | Y | 5.5 s | writer | 227 of 239 |
+| `test --no-run` | Y | 1.7 s | reader | 239 of 239 |
+| `build`, nothing changed | X, Y | 0.55 s each | reader | all |
+| Concurrent `build` after one local edit each | X, Y | 1.25 s each | reader | all |
+| `build` after deleting worktree X | Y | 0.69 s | reader | 239 of 239, local 2 of 2 fresh |
+
+- Test subset (two tests that need no external service) and program output
+  were the same as plain Cargo in both trees, before and after the edits.
+- No E0460, no permission error, no fallback in any step.
+- Pool root 0.757 GiB against 1.784 GiB for the two plain targets, 57.55%
+  less. That figure includes the debug policy and is not the effect of sharing
+  across lockfiles alone.
+- After deleting worktree X the report listed its private directory as
+  evicted and tree Y still hit every unit: the link fix holds on macOS.
+
+### What it shows
+
+- **Units compiled under one lockfile are reused under another** on a real
+  project, for the case "packages added, none changed". An upgraded package
+  and a git dependency at a new revision were not covered on the host; both
+  are covered on Linux by the fixture and the generated project.
+- **The experiment found a defect in the experimental pool key.** The two trees
+  got two pools, the second seeded from the first with hard links, because the
+  key still held the list of per-package debug settings, which differs
+  whenever the package set differs. Reuse happened through seeding, not
+  through one pool. Fixed below.
+
+## 2026-12-08: one pool per repository by default, with eviction by unit (Linux)
+
+The key now holds the rule for debug info, not its expansion per package, so
+all lockfiles of a repository map to one pool. The switch is gone; this is the
+only mode. Under a quota, units are evicted least recently used first, and
+units last used by the same invocation go together.
+
+Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1`, the generated project with 188
+lockfile packages, two worktrees whose lockfiles differ in two package
+versions. Single runs.
+
+| Step | Wall | Role | External fresh | Pool |
+| --- | --- | --- | --- | --- |
+| Tree 0 `run`, cold | 24.6 s | writer | 0 of 130 | |
+| Tree 0 `test` | 7.9 s | writer | 127 of 154 | |
+| Tree 1 `run`, other lockfile | 6.7 s | writer | 122 of 130 | same pool |
+| Tree 1 `test` | 3.8 s | writer | 153 of 154 | 0.370 GiB, one generation |
+| Tree 0 `run` with a quota one third of the pool below the total | 0.5 s | reader | 130 of 130 | 0.276 GiB |
+| Tree 1 `test` afterwards | 8.2 s | writer | 120 of 154 | |
+| Tree 0 `test` afterwards | 3.8 s | writer | 153 of 154 | |
+
+Results equal plain Cargo in both trees. No fallback after the eviction.
+
+A first version evicted single units in order of use and broke: Cargo rebuilt
+an evicted dependency and then wanted to rewrite the unit that depended on it,
+which is sealed, so the writer failed and the tool fell back. Evicting
+everything up to a point in time, with one time per invocation, never keeps a
+unit without its dependencies. Not run on the host.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

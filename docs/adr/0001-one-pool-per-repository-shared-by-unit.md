@@ -23,3 +23,9 @@ is estimated at 19.611 GiB more and going across repositories adds only
   directory the choice of unit is Cargo's.
 - A pool only grows as lockfiles change, so eviction has to work on single
   units, not on whole pools.
+- Sealed units cannot be rewritten, and Cargo rewrites a unit when one of its
+  dependencies is rebuilt. Eviction therefore removes everything last used up
+  to a point in time, with one time per invocation, so that no unit is kept
+  without its dependencies.
+- The pool key holds the rule for debug info, not the per-package settings it
+  expands to, or every lockfile would get its own pool again.

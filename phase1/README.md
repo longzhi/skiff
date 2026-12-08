@@ -15,32 +15,26 @@ through `cargo metadata` and runs the real Cargo.
 
 ## Scope
 
-Worktrees that share one `Cargo.lock`. Each distinct set of inputs (Cargo,
-rustc, lockfile, external package set, compiler flags from the environment,
-debug choice)
-gets its own sub-pool. Sharing across repositories is a planned follow-up; see
-"After phase 1" in `docs/design.md`.
+The worktrees of one repository, whatever their lockfiles. Each distinct set
+of inputs (Cargo, rustc, repository, compiler flags from the environment,
+debug choice) gets its own pool. Inside a pool, a unit is reused by every
+worktree whose lockfile resolves the package and everything it depends on to
+the same sources. Sharing across repositories is a follow-up; see "After
+phase 1" in `docs/design.md`.
 
 ## What it adds to the prototype
 
 | Prototype limit | Now |
 |---|---|
 | A reader fails on a unit the pool lacks | The pool is extended: a new generation is seeded with hard links to the existing units, the command adds the missing ones, and `current` switches to it |
-| A different lockfile is an error | It gets its own sub-pool |
+| A different lockfile is an error | It shares the pool, and the units it has in common |
 | Old generations are kept for ever | A generation that is neither current nor held by a reader is deleted |
-| No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then idle sub-pools and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. Private directories of deleted worktrees are always removed |
+| No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then units of pools nobody is using and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. Private directories of deleted worktrees are always removed |
 | Only `cargo build` | `build`, `check`, `test`, `run`, `clippy` |
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
 | Artifacts embed the writer's build path | Every pooled build uses Cargo's `trim-paths = "all"` |
-| Dependencies carry full debug info | External packages are built without it; `--debug-deps` builds named packages, or all, with full debug info, in a sub-pool of its own seeded from the one without |
-
-## Experimental: one pool per repository
-
-`--experimental-unit-sharing` keys the pool by repository instead of lockfile,
-so worktrees with different lockfiles share the units they have in common. It
-is the experiment the phase 1 gate starts with; see "The phase 1 gate" in
-`docs/design.md`.
+| Dependencies carry full debug info | External packages are built without it; `--debug-deps` builds named packages, or all, with full debug info, in a pool of its own seeded from the one without |
 
 ## Debugging
 
@@ -52,18 +46,18 @@ directory.
 
 ## Checked
 
-`acceptance.py` runs 54 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 58 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
-Cargo), a second lockfile, quota eviction, no build paths in libraries, debug info
+Cargo), a second lockfile in the same pool, quota eviction of units, pools and private directories, no build paths in libraries, debug info
 for dependencies on request, and values read in gdb or LLDB (skipped where
 neither is installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 54 of 54 |
-| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the newer checks, and a fix to how build directories link into the pool, have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 58 of 58 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 54 of 54 at commit e294ffd; one pool per repository as the default and eviction by unit have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -87,6 +81,7 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - A worktree whose incremental cache was deleted rebuilds nothing until its
   next edit; that build is then slower once (10.6 s against 3.7 s on one
   project). Caches are deleted only for worktrees no invocation is using.
+- Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until
   the quota evicts it.

@@ -5,14 +5,15 @@ external dependencies.
     skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--debug-deps all|NAME,...]
                   [--report FILE] -- test --no-run
 
-Scope of this version: worktrees that share one Cargo.lock (the same
-repository at commits with the same lockfile). Each distinct set of inputs
-gets its own sub-pool under POOL/pools/. Local packages are always built in a
-build directory private to the worktree.
+Scope of this version: the worktrees of one repository, whatever their
+lockfiles, share one pool under POOL/pools/ per toolchain and debug choice.
+A unit is reused by every worktree whose lockfile resolves the package and
+everything it depends on to the same sources. Local packages are always
+built in a build directory private to the worktree.
 
 How one invocation goes:
 
-1. Reader. Pin the current generation of the sub-pool and run Cargo with a
+1. Reader. Pin the current generation of the pool and run Cargo with a
    private build directory whose external package directories are links into
    that generation. The generation is read-only, so this can only succeed if
    every external unit the command needs is already there.
@@ -28,13 +29,14 @@ How one invocation goes:
 
 Afterwards superseded generations that no reader holds are deleted, and if
 --max-bytes is set, idle worktrees first lose their incremental caches and
-then idle sub-pools and idle private directories are evicted, least recently
-used first. --incremental-idle-days deletes those caches by age instead. Private directories of worktrees that no longer
-exist are always deleted.
+then units of pools nobody is using and idle private directories are
+evicted, least recently used first. --incremental-idle-days deletes those
+caches by age instead. Private directories of worktrees that no longer exist
+are always deleted.
 """
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -165,16 +167,18 @@ def trim_flags(cargo, cargo_version, root):
     return found
 
 
-def inputs(cargo, project, debug_deps, root, unit_sharing=False):
+def inputs(cargo, project, debug_deps, root):
     """Return (key, external package ids -> names, extra cargo flags, policy,
     package names -> their directory in the pool).
 
-    The policy is a list of --config arguments, the same for every worktree:
-    paths are trimmed so that no artifact embeds a worktree or build
-    directory, and external packages are built without debug info unless
-    debug_deps names them (or is "all"), which gives those full debug info.
-    Local packages keep the project's own debug setting. The policy is part of the key, so each debug choice
-    has its own sub-pool and the quota evicts the ones no longer used."""
+    The key names one pool for all worktrees of a repository, whatever their
+    lockfiles: it holds the toolchain, the repository and the rule for debug
+    info, but no package list. The policy is that rule spelled out for this
+    worktree's packages as --config arguments: paths are trimmed so that no
+    artifact embeds a worktree or build directory, and external packages are
+    built without debug info unless debug_deps names them (or is "all"),
+    which gives those full debug info. Local packages keep the project's own
+    debug setting. Each debug choice has its own pool."""
     cargo_version = version(cargo, "-V")
     unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
     unstable_help = subprocess.run(
@@ -213,51 +217,45 @@ def inputs(cargo, project, debug_deps, root, unit_sharing=False):
     policy += ["profile.dev.package.%s.debug=%s" % (
                    name, str("all" in wanted or name in wanted).lower())
                for name in sorted(set(packages.values()))]
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
+                            capture_output=True, text=True).stdout.strip()
+    repository = (project / common).resolve() if common else Path(meta["workspace_root"])
     key = {
-        "format": 4,
+        "format": 5,
         "cargo": cargo_version,
         "rustc": compiler,
-        "lock": digest(Path(meta["workspace_root"]) / "Cargo.lock"),
-        "packages": sorted(packages),
+        "repository": str(repository),
         "flags": flags,
-        "policy": policy,
+        "policy": {"trim": trim is not None, "debug": sorted(wanted)},
         "env": {name: os.environ.get(name) for name in (
             "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")},
     }
-    dirs = {name: name for name in packages.values()}
-    if unit_sharing:
-        # Experimental: one pool for all worktrees of a repository, whatever
-        # their lockfiles. Cargo names a unit's directory after the package
-        # name and a hash, and that hash does not tell two revisions of a git
-        # dependency apart. So each package gets a pool directory named after
-        # everything that determines its source: its own id and exact source
-        # (which carries the git revision or registry) and those of all
-        # packages it depends on. Within such a directory the choice of
-        # unit is left to Cargo's unit hash and fingerprints.
-        edges = {node["id"]: node["dependencies"] for node in meta["resolve"]["nodes"]}
+    # Cargo names a unit's directory after the package name and a hash, and
+    # that hash does not tell two revisions of a git dependency apart. So
+    # each package gets a pool directory named after everything that
+    # determines its source: its own id and exact source (which carries the
+    # git revision or registry) and those of all packages it depends on.
+    # Within such a directory the choice of unit is left to Cargo's unit
+    # hash and fingerprints.
+    edges = {node["id"]: node["dependencies"] for node in meta["resolve"]["nodes"]}
+    sources = {p["id"]: p["source"] for p in meta["packages"]}
 
-        def closure(start):
-            seen, todo = set(), [start]
-            while todo:
-                for dep in edges.get(todo.pop(), ()):
-                    if dep not in seen:
-                        seen.add(dep)
-                        todo.append(dep)
-            return sorted([dep, sources.get(dep)] for dep in seen)
+    def closure(start):
+        seen, todo = set(), [start]
+        while todo:
+            for dep in edges.get(todo.pop(), ()):
+                if dep not in seen:
+                    seen.add(dep)
+                    todo.append(dep)
+        return sorted([dep, sources.get(dep)] for dep in seen)
 
-        sources = {p["id"]: p["source"] for p in meta["packages"]}
-
-        for name in dirs:
-            ident = [[i, sources[i], closure(i)] for i in sorted(packages)
-                     if packages[i] == name]
-            dirs[name] = name + "-" + hashlib.sha256(
-                json.dumps(ident).encode()).hexdigest()[:16]
-        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
-                                capture_output=True, text=True).stdout.strip()
-        repository = (project / common).resolve() if common else Path(meta["workspace_root"])
-        key.update(format="4-unit-sharing", lock=None, packages=None,
-                   repository=str(repository))
+    dirs = {}
+    for name in set(packages.values()):
+        ident = [[i, sources[i], closure(i)] for i in sorted(packages)
+                 if packages[i] == name]
+        dirs[name] = name + "-" + hashlib.sha256(
+            json.dumps(ident).encode()).hexdigest()[:16]
     return key, packages, flags, policy, dirs
 
 
@@ -380,13 +378,10 @@ def read_manifest(gen):
     return json.loads((gen / "manifest.json").read_text())
 
 
-def seed(new_units, old, manifest, names=None):
-    """Hard-link every complete unit of the old generation into the new one,
-    or only the units of the named packages."""
+def seed(new_units, old, units):
+    """Hard-link the given units of the old generation into the new one."""
     old_units = old / "units"
-    for unit in manifest["units"]:
-        if names is not None and unit.split("/")[0] not in names:
-            continue
+    for unit in units:
         for directory, _, files in os.walk(old_units / unit):
             rel = Path(directory).relative_to(old_units)
             (new_units / rel).mkdir(parents=True, exist_ok=True)
@@ -436,7 +431,7 @@ def pin(pool):
 
 @contextmanager
 def sibling(pools, pool, key):
-    """Yield (generation, manifest) of another sub-pool that differs from
+    """Yield (generation, manifest) of another pool that differs from
     this one only in policy, pinned against collection and eviction, or
     (None, None). Its units for unchanged packages are the same units."""
     base = dict(key, policy=None)
@@ -455,6 +450,48 @@ def sibling(pools, pool, key):
             finally:
                 lease.__exit__(None, None, None)
     yield None, None
+
+
+def touch(pool, units, now):
+    """Record that these units were used by the invocation that started at
+    `now`, for eviction. All units of one invocation get the same time: a
+    unit is then never older than a unit that depends on it, so evicting
+    everything up to some time never leaves a unit without its dependency.
+    (Cargo would rebuild the dependency and then want to rewrite the unit
+    that was kept, which is sealed.)"""
+    used = pool / "used"
+    used.mkdir(exist_ok=True)
+    for unit in units:
+        with (used / unit.replace("/", "@")).open("a"):
+            pass
+        os.utime(used / unit.replace("/", "@"), ns=(now, now))
+
+
+def shrink(pool, drop):
+    """Publish a generation without the given units, or delete the pool if
+    none would remain. The caller holds the use lock exclusively, so nobody
+    is reading, and the writer lock."""
+    old = pool / os.readlink(pool / "current")
+    manifest = read_manifest(old)
+    keep = sorted(set(manifest["units"]) - set(drop))
+    if not keep:
+        remove_tree(pool)
+        return
+    gen = pool / ("generation-" + uuid.uuid4().hex)
+    with flock(pool / "leases" / gen.name, shared=True):
+        try:
+            (gen / "units").mkdir(parents=True)
+            seed(gen / "units", old, keep)
+            seal(gen, manifest["key"], set(keep), old, manifest)
+            tmp = pool / (".next-" + gen.name)
+            tmp.symlink_to(gen.name, target_is_directory=True)
+            os.replace(tmp, pool / "current")
+        except BaseException:
+            remove_tree(gen)
+            raise
+    for unit in drop:
+        (pool / "used" / unit.replace("/", "@")).unlink(missing_ok=True)
+    collect(pool)
 
 
 def collect(pool):
@@ -480,19 +517,22 @@ def tree_dir(root, project):
 
 def stamp(path):
     try:
-        return path.stat().st_mtime
+        return path.stat().st_mtime_ns
     except FileNotFoundError:
         return 0
 
 
-def enforce_quota(root, max_bytes, idle_days=None):
+def enforce_quota(root, max_bytes, idle_days=None, since=0):
     """Delete the private directories of worktrees that no longer exist, and
     the incremental caches of worktrees idle for more than idle_days.
     Then, until the pool root is under quota, evict what is idle, least
     recently used first, in two rounds: the incremental caches of worktrees,
-    which cost nothing until that worktree's next edit, and then whole
-    sub-pools and private directories alike. Everything evicted can be
-    rebuilt. Whatever this invocation uses is locked by it and never idle."""
+    which cost nothing until that worktree's next edit, and then single
+    units of pools and whole private directories alike. Everything evicted
+    can be rebuilt. The caller holds the lock of its own private directory;
+    units used since `since` (the start of this invocation) are kept, units
+    last used by the same invocation go together (see touch), and a pool is
+    only touched while no invocation is using it."""
     evicted = []
 
     def drop_incremental(tree):
@@ -507,7 +547,7 @@ def enforce_quota(root, max_bytes, idle_days=None):
     def evict(victim, lock):
         with flock(victim / lock, blocking=False) as idle:
             if idle:
-                (strip if lock == "build.lock" else remove_tree)(victim)
+                strip(victim)
                 evicted.append(victim.parent.name + "/" + victim.name)
 
     def discard(path):
@@ -561,20 +601,52 @@ def enforce_quota(root, max_bytes, idle_days=None):
                    key=lambda p: stamp(p / "project"))
     if idle_days is not None:
         for tree in trees:
-            if time.time() - stamp(tree / "project") > idle_days * 86400:
+            if time.time() - stamp(tree / "project") / 1e9 > idle_days * 86400:
                 drop_incremental(tree)
     if max_bytes:
         for tree in trees:
             if tree_bytes(root) <= max_bytes:
                 break
             drop_incremental(tree)
-        candidates = ([(stamp(p / "last-used"), p, "use.lock") for p in entries("pools")]
-                      + [(stamp(p / "project"), p, "build.lock") for p in trees])
-        for _, victim, lock in sorted(candidates):
-            if tree_bytes(root) <= max_bytes:
+        candidates = [(stamp(p / "project"), str(p), p, None) for p in trees]
+        sizes = {}
+        for pool in entries("pools"):
+            if not (pool / "current").is_symlink():
+                with flock(pool / "use.lock", blocking=False) as idle:
+                    if idle:  # nothing was ever published here
+                        remove_tree(pool)
+                continue
+            try:
+                units = read_manifest(pool / "current")["units"]
+            except (FileNotFoundError, ValueError):
+                continue
+            for unit in units:
+                used = stamp(pool / "used" / unit.replace("/", "@"))
+                if used < since:
+                    candidates.append((used, unit, pool, unit))
+        need, drops = tree_bytes(root) - max_bytes, {}
+        last = None
+        for used, _, victim, unit in sorted(candidates):
+            if need <= 0 and not (unit and used == last):
                 break
-            if victim.is_dir():
-                evict(victim, lock)
+            if unit is None:
+                if victim.is_dir():
+                    evict(victim, "build.lock")
+                    need = tree_bytes(root) - max_bytes - sum(sizes.values())
+            else:
+                # An estimate: the bytes come back once the generation that
+                # holds the unit is deleted.
+                sizes[victim, unit] = tree_bytes(victim / "current" / "units" / unit)
+                need -= sizes[victim, unit]
+                drops.setdefault(victim, []).append(unit)
+                last = used
+        for pool, drop in drops.items():
+            with flock(pool / "use.lock", blocking=False) as idle, \
+                    flock(pool / "writer.lock", blocking=False) as free:
+                if not (idle and free and (pool / "current").is_symlink()):
+                    continue
+                shrink(pool, drop)
+                evicted.append("pools/" + pool.name + ("/units" if pool.exists() else ""))
         if tree_bytes(root) > max_bytes:
             log("over quota; everything that remains is in use")
     sweep()
@@ -600,13 +672,11 @@ def hold(directory, name, shared=False):
 
 # -------------------------------------------------------------------- main
 
-def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days,
-           unit_sharing):
+def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs = inputs(cargo, project, debug_deps, root,
-                                                unit_sharing)
+    key, packages, flags, policy, dirs = inputs(cargo, project, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
@@ -635,11 +705,13 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                 with sibling(pools, pool, key) if not (old or refresh) else (
                         nullcontext((None, None))) as (other, other_manifest):
                     if old:
-                        seed(units, old, old_manifest)
+                        seed(units, old, old_manifest["units"])
                     elif other:
-                        seed(units, other, other_manifest, set(dirs.values()))
+                        seed(units, other, [u for u in other_manifest["units"]
+                                            if u.split("/")[0] in set(dirs.values())])
                         report["seeded_from"] = other.parent.name
                     result = attempt(units, True)
+                    touch(pool, result["complete"], started)
                     if result["misplaced"]:
                         raise Unsupported("unexpected Cargo output layout")
                     # Cargo exited by itself, so every unit it reported is
@@ -666,8 +738,12 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
         link = pool / "current"
         return os.readlink(link) if link.is_symlink() else None
 
-    with hold(pool, "use.lock", shared=True), hold(tree, "build.lock"):
-        (pool / "last-used").write_text(str(time.time()))
+    started = None
+    with hold(tree, "build.lock"), ExitStack() as using:
+        using.enter_context(hold(pool, "use.lock", shared=True))
+        # The start of this invocation, as this file system stores times.
+        os.utime(tree / "build.lock")
+        started = stamp(tree / "build.lock")
         (tree / "project").write_text(str(project))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
@@ -680,6 +756,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                 if gen is not None:
                     try:
                         result = attempt(latest, False)
+                        touch(pool, result["complete"], started)
                     finally:
                         lease.__exit__(None, None, None)
                     if result["misplaced"]:
@@ -705,7 +782,8 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                 if free:
                     collect(pool)
             repair_views(root, key_id, pool)
-            report["evicted"] = enforce_quota(root, max_bytes, idle_days)
+            using.close()  # eviction needs pools that nobody is using
+            report["evicted"] = enforce_quota(root, max_bytes, idle_days, started)
 
 
 def private(root, project, cargo, command):
@@ -719,12 +797,12 @@ def private(root, project, cargo, command):
 
 
 def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
-        idle_days=None, unit_sharing=False):
+        idle_days=None):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
     try:
         return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps,
-                      idle_days, unit_sharing)
+                      idle_days)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
         return dict(private(root, project, cargo, command), reason=str(reason))
@@ -737,18 +815,15 @@ def main():
     parser.add_argument("pool", type=Path)
     parser.add_argument("project", type=Path)
     parser.add_argument("--refresh", action="store_true",
-                        help="rebuild the sub-pool from nothing")
+                        help="rebuild the pool from nothing")
     parser.add_argument("--max-bytes", type=int,
                         default=int(os.environ.get("SKIFF_POOL_MAX_BYTES", "0")),
-                        help="evict idle sub-pools and private directories above this size")
+                        help="evict idle pools and private directories above this size")
     idle = os.environ.get("SKIFF_POOL_INCREMENTAL_IDLE_DAYS")
     parser.add_argument("--incremental-idle-days", type=float, metavar="DAYS",
                         default=float(idle) if idle else None,
                         help="delete the incremental caches of worktrees "
                              "not built for this long")
-    parser.add_argument("--experimental-unit-sharing", action="store_true",
-                        default=os.environ.get("SKIFF_POOL_UNIT_SHARING") == "1",
-                        help="one pool per repository instead of one per lockfile")
     parser.add_argument("--debug-deps", metavar="all|NAME,...",
                         default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
                         help="build these external packages with debug info")
@@ -757,8 +832,7 @@ def main():
     cut = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
     report = run(args.pool, args.project, command, args.refresh, args.max_bytes,
-                 args.debug_deps, args.incremental_idle_days,
-                 args.experimental_unit_sharing)
+                 args.debug_deps, args.incremental_idle_days)
     if args.report:
         args.report.write_text(json.dumps(report, sort_keys=True))
     log(" ".join(k + "=" + str(report[k]) for k in

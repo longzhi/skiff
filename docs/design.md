@@ -759,6 +759,12 @@ reaches". Each step stops the work for a reassessment if it fails.
 | Debugging intact | Local code debugs as with plain Cargo. From the worktree root nothing is configured; elsewhere the debugger takes a configuration file the tool generates. Stepping into a dependency needs `--debug-deps` first |
 | A week of daily use | Agents build one real repository through the tool for a week, behind a `cargo` forwarder on `PATH`. No wrong result, checked once against plain Cargo during the week; no manual disk cleanup under the quota; the share of fallbacks is reported |
 
+The experiment for the first row passed on the host on 2026-12-08 for two
+lockfiles of project A where one adds packages and changes none, and on Linux
+for changed versions and a changed git revision. The pool per repository and
+the eviction of single units are in the tool since then; see
+`docs/measurements.md`.
+
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
 debugger configuration), then a full acceptance run on the host, then the 12 GiB

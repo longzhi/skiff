@@ -205,25 +205,50 @@ def main():
               "both trees then read it and print their own value", rows)
         check(generations(pool) == before, "the unfinished generation is removed")
 
-    write(trees[3], "Cargo.toml", (trees[3] / "Cargo.toml").read_text()
-          .replace("[dev-dependencies]", "[dev-dependencies]\n# changed"))
     lock = trees[3] / "Cargo.lock"
     lock.write_text(lock.read_text() + "\n")
+    plain = pool_run(pool, trees[0], "run")["pool"]
     row = pool_run(pool, trees[3], "run")
-    old_pool = (pool / "pools" / row["pool"]).parent / pool_run(pool, trees[0], "run")["pool"]
-    check(row["exit"] == 0 and row["role"] == "writer" and len(generations(pool)) == 2,
-          "a different lockfile gets its own sub-pool", row)
-    row = pool_run(pool, trees[3], "run", extra=["--max-bytes", "1"])
-    check(row["exit"] == 0 and "pools/" + old_pool.name in row["evicted"]
-          and not old_pool.exists() and len(generations(pool)) == 1,
-          "the quota evicts the idle sub-pool, not the one in use", row)
+    check(row["exit"] == 0 and row["role"] == "reader" and row.get("pool") == plain,
+          "a lockfile that differs only in its text reads the same pool", row)
+    everything = ["--debug-deps", "all"]
+    row = pool_run(pool, trees[3], "run", extra=everything)
+    other = pool / "pools" / row["pool"]
+    check(row["exit"] == 0 and row["role"] == "writer" and row["pool"] != plain
+          and len(generations(pool)) == 2,
+          "another debug choice gets its own pool", row)
+    units = skiff_pool.read_manifest(pool / "pools" / plain / "current")["units"]
+    mine = Path(pool_run(pool, trees[0], "run")["target"]).parent
+    caches = [c for kind in ("views/*", "fallback")
+              for c in (pool / "private").glob("*/%s/*/incremental" % kind)
+              if mine not in c.parents]
+    # Incremental caches of idle worktrees go first; ask for one byte more.
+    quota = skiff_pool.tree_bytes(pool) - sum(map(skiff_pool.tree_bytes, caches)) - 1
+    row = pool_run(pool, trees[0], "run", extra=["--max-bytes", str(quota)])
+    left = skiff_pool.read_manifest(pool / "pools" / plain / "current")["units"]
+    check(row["exit"] == 0 and row["role"] == "reader" and row["stdout"].strip() == "43"
+          and "pools/%s/units" % plain in row["evicted"] and other.exists()
+          and 0 < len(left) < len(units) and len(generations(pool)) == 2,
+          "a quota slightly too small evicts the least recently used units of a pool, "
+          "not the pool", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["role"] == "reader" and row["local"] == row["local_fresh"],
+          "the command that just ran still finds every unit it needs", row)
+    row = pool_run(pool, trees[0], "test")
+    check(row["exit"] == 0 and row["role"] == "writer" and "test dev ... ok" in row["stdout"],
+          "a command that needs an evicted unit builds it again", row)
+    row = pool_run(pool, trees[3], "run", extra=everything + ["--max-bytes", "1"])
+    check(row["exit"] == 0 and "pools/" + plain in row["evicted"]
+          and not (pool / "pools" / plain).exists() and len(generations(pool)) == 1,
+          "a quota of one byte evicts the idle pool, not the units just used", row)
     left = [p.name for p in (pool / "private").iterdir() if not p.name.startswith(".")]
     check(len(left) == 1 and sum(e.startswith("private/") and e.count("/") == 1 for e in row["evicted"]) == 3
           and Path(row["target"]).parent.name == left[0],
           "and the private directories of the idle worktrees, not its own", row)
-    row = pool_run(pool, trees[0], "run")
-    check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43",
-          "an evicted sub-pool is rebuilt on demand", row)
+    row = pool_run(pool, trees[0], "run", extra=["--max-bytes", "1"])
+    check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43"
+          and row["pool"] == plain and "pools/" + other.name in row["evicted"],
+          "an evicted pool is rebuilt on demand", row)
 
     def artifacts(row):
         return [p for p in (pool / "pools" / row["pool"]).rglob("*")
@@ -244,12 +269,12 @@ def main():
     row = pool_run(pool, trees[0], "test", extra=["--debug-deps", "fixture-dev"])
     check(row["exit"] == 0 and row["role"] == "writer" and row["pool"] != plain
           and "test dev ... ok" in row["stdout"] and mentions(artifacts(row), b"debug_info"),
-          "debug info for a named external package is built in its own sub-pool", row)
+          "debug info for a named external package is built in its own pool", row)
     check(row.get("seeded_from") == plain and 0 < row["fresh"] < row["external"],
-          "which reuses the unaffected units of the sub-pool without it", row)
+          "which reuses the unaffected units of the pool without it", row)
     row = pool_run(pool, trees[0], "run")
     check(row["role"] == "reader" and row["pool"] == plain and row["local"] == row["local_fresh"],
-          "going back reads the sub-pool without debug info and rebuilds nothing", row)
+          "going back reads the pool without debug info and rebuilds nothing", row)
     program = Path(row["target"]) / "debug" / "fixture-app"
     seen = inspect(trees[0], program, "fixture_private::shift", "amount")
     if seen is None:
@@ -305,8 +330,7 @@ def main():
     check(row["evicted"] == [entry] and not caches(idle) and caches(row),
           "an age limit takes the incremental cache of an idle worktree too", row)
 
-    # Experimental: worktrees with different lockfiles in one pool.
-    flag = ["--experimental-unit-sharing"]
+    # Worktrees with different lockfiles in one pool.
     git(trees[2], "checkout", "-q", "src/main.rs")
     offset(trees[2], 2)
     offset(trees[0], 3)
@@ -316,16 +340,16 @@ def main():
                    capture_output=True)
     check((trees[0] / "Cargo.lock").read_text() != (trees[2] / "Cargo.lock").read_text(),
           "two worktrees now have different lockfiles")
-    first = pool_run(pool, trees[0], "test", extra=flag)
-    second = pool_run(pool, trees[2], "test", extra=flag)
-    check(first["exit"] == second["exit"] == 0 and first.get("pool") == second.get("pool")
+    first = pool_run(pool, trees[0], "test")
+    second = pool_run(pool, trees[2], "test")
+    check(first["exit"] == second["exit"] == 0 and first.get("pool") == second.get("pool") == plain
           and "test dev ... ok" in second["stdout"],
-          "with unit sharing they use one pool and both pass their tests", [first, second])
+          "they use one pool and both pass their tests", [first, second])
     check(second["role"] == "writer" and 0 < second["fresh"] < second["external"],
           "the second reuses the units it has in common with the first and adds the rest", second)
     # The second tree goes first: the units it shares were compiled through
     # the first tree's build directory, whose links are stale by now.
-    rows = [pool_run(pool, tree, "run", extra=flag) for tree in (trees[2], trees[0])]
+    rows = [pool_run(pool, tree, "run") for tree in (trees[2], trees[0])]
     check([r["stdout"].strip() for r in rows] == ["42", "43"]
           and all(r["role"] == "reader" and r["pool"] == first["pool"] for r in rows),
           "afterwards both read the same generation and print their own value", rows)
