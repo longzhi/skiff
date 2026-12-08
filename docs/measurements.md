@@ -108,15 +108,6 @@ function-level sharing cannot recover.
 duplication across build directories was between build directories of the same
 repository.
 
-### What it does not show
-
-- **Why 16 GiB of dependency artifacts have the same build-unit name and
-  different bytes.** The estimate by name is 36.89 GiB and the content hash
-  confirms 20.53 GiB. A possible cause is paths that differ per build directory,
-  such as build-script output directories, embedded in an artifact and then
-  propagated to its dependents through recorded crate hashes. This is not
-  verified. It decides how phase 1 keys its store: by build-unit identity, or by content.
-
 ## 2026-12-08: why packages have several build units
 
 The same 53 build directories, rescanned with section 5 of
@@ -180,6 +171,133 @@ du -sh /tmp/with-debug /tmp/without-debug
 
 This is one project. It cannot be applied to the whole machine as it stands.
 
+## 2026-12-08: five measurements on the host
+
+Apple M2 Ultra, 24 cores, 192 GiB of memory, macOS 27.0.1, APFS, native arm64.
+Existing build directories were only read. New builds went to `/tmp`.
+
+### 1. What existing tools already deliver
+
+Projects A and B resolve 329 and 322 external packages; 216 have the same source
+and version. Each configuration built A, B, then two more worktrees of A, each
+into its own empty target directory, with any shared cache starting empty. The
+four builds request 1,491 external dependency build units in total. Each
+configuration was run once, cold.
+
+| Configuration | Units compiled | Effective hit rate | Total time | New exclusive APFS space |
+| --- | --- | --- | --- | --- |
+| Cargo 1.98.0, default | 1,491 | 0.00% | 204.327 s | 9.646 GiB |
+| Cargo 1.98.0 with sccache 0.21.0 | 908 | 39.10% | 208.502 s | 10.315 GiB |
+| Cargo 1.102.0-nightly, default | 1,491 | 0.00% | 145.354 s | 6.763 GiB |
+| Same nightly, manually shared build directory | 591 | 60.36% | 68.949 s | 3.551 GiB |
+
+The shared configuration sets `CARGO_BUILD_BUILD_DIR` and keeps a separate
+`CARGO_TARGET_DIR` per tree. Against the same nightly's default it compiles 900
+fewer units, takes 52.6% less time and adds 47.5% less exclusive space. The
+independent project B hit 158 of 378 units (41.80%). Each extra worktree of A
+hit 371 of 371. The 47.5% holds for this sequence of four builds and is not a
+machine-wide disk figure.
+
+sccache hit 45.24% of the Rust requests it could cache, which is 39.10% of all
+dependency units. Its total time and disk use were both above the stable default.
+
+As of this date neither `-Z help` on the nightly nor Cargo's documentation
+offered a switch for an automatic cross-workspace artifact cache, so that
+feature has no measurement here.
+
+Building A and B concurrently with the stable default took 74.360 s against
+112.999 s in sequence, a speed-up of 1.52. The concurrent run used 7.87 logical
+cores on average, 32.79% of the machine.
+
+**What it shows.** Most of what phase 1 set out to do is available from Cargo's
+shared build directory. Two builds at once did not saturate this machine's CPU,
+so the case for a global scheduler is not supported by this measurement. Not
+measured: several builds writing to one shared build directory at the same time,
+and the stable toolchain.
+
+### 2. Why dependency libraries with the same name differ
+
+Nine pairs of `.rlib` files with the same name and different content were
+examined with rustc 1.91.1: five packages with a build script and four without.
+All 26 pairs of object files were byte-identical. All 9 pairs of `lib.rmeta`,
+and the crates' own hashes, differed. Archive member timestamps were all zero.
+
+| What differed | Pairs |
+| --- | --- |
+| A different `OUT_DIR` path, upstream crate hashes equal | 3 |
+| A generated-source path and upstream crate hashes | 1 |
+| Upstream crate hashes, no differing path string found directly | 5 |
+
+A controlled rebuild confirmed the propagation. With source and lockfile fixed
+and only the output directory changed, the `.rmeta` and own hash of
+`serde_core`, `serde` and `serde_json` all changed. With the same path mapping
+passed to both builds, so that both output directories map to one location, 3 of
+3 whole `.rlib` files were byte-identical.
+
+Swapping the libraries shows the design boundary. After a swap and a recompile
+of the consumer, 3 of 9 pairs built and 6 failed with E0460. With the
+already-compiled downstream kept, all 9 failed with E0460.
+
+**What it shows.** Object members can be deduplicated by content. Reusing a
+whole `.rlib` also requires the metadata identity that its downstream was built
+against. The nine pairs come from one pair of worktrees: they establish the
+mechanism and do not apportion the machine-wide gap of 16.36 GiB.
+
+### 3. Dependencies without debug info, rebuilt on demand
+
+Project A, 303 packages, 20 test programs, cargo and rustc 1.98.0,
+`cargo test --frozen --no-run`.
+
+| Step | Result |
+| --- | --- |
+| Earlier clean builds for reference | 3.550 GiB with debug info, 2.171 GiB without |
+| Debug info for local packages only, cold build | 43.615 s, 2.599 GiB, about 26.8% below the full-debug build |
+| Then debug info restored for three dependencies in the same target directory | 46 packages and 74 build units rebuilt, 37.463 s; the directory grew to 4.549 GiB because both sets of artifacts are kept |
+
+LLDB hit all four breakpoints, one in local code and one in each of the three
+dependencies, read the expected values, and showed backtraces pointing at the
+right local call lines.
+
+**What it shows.** Restoring debug info on demand works on this project. It has
+two costs: about 37 s before the first debugging session, and more disk than a
+full-debug build unless the superseded artifacts are evicted.
+
+### 4. Path remapping and byte identity
+
+Project B, two worktrees at one commit, cargo and rustc 1.98.0, local libraries
+built from an empty target directory.
+
+| Configuration | Identical local object files | Share of object bytes identical |
+| --- | --- | --- |
+| Default | 0 of 256 | 0% |
+| `--remap-path-prefix=$PWD=.` | 255 of 256 | 99.80% |
+| The same, plus `CARGO_INCREMENTAL=0` | 15 of 16 | 93.44% |
+
+In all three configurations the whole local `.rlib` and the stand-alone `.rmeta`
+were not identical. With remapping, LLDB started outside the worktree showed
+source correctly once `target.source-map` pointed at the real source root.
+
+**What it shows.** Deduplication has to work on object members. Comparing whole
+`.rlib` files would miss 99.80% of the identical object bytes in this sample.
+The denominator is object members, not the whole build directory.
+
+### 5. From saving a change to seeing the new value
+
+Project A, cargo and rustc 1.98.0, warm incremental builds. The return value of
+a real leaf function was changed back and forth. Time runs from the completed
+save until a single test first prints the expected new value.
+
+| Scenario | Samples | p50 | p95 |
+| --- | --- | --- | --- |
+| One worktree | 20 | 5.205 s | 5.299 s |
+| Four worktrees at once, per response | 80 | 6.489 s | 6.729 s |
+| Four worktrees at once, until all four returned | 20 rounds | 6.555 s | 6.933 s |
+
+**What it shows.** A p95 of 0.2 s by the same end-to-end measure needs a speed-up
+of 26.5 for one worktree and 33.6 for a response among four. Where the five
+seconds go, type checking, code generation, linking or starting the test, has
+not been measured.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
@@ -208,7 +326,9 @@ repositories with the same configuration were byte-identical with no special fla
 
 Phase 1, which runs on the official toolchain, can therefore share a workspace's
 own code between worktrees if paths are remapped and the store addresses object
-code rather than archive files. How much this adds on real projects is not measured.
+code rather than archive files. On a real project the whole library file was
+not identical even with incremental compilation off, while 99.80% of the object
+bytes were; see measurement 4 on the host.
 
 ## Reproduced counterexamples
 

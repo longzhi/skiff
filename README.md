@@ -69,9 +69,15 @@ One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
   extra build units come from different build profiles, and only 6% from
   different feature sets.
 
-Sharing is worth doing, mostly for the compile time it saves. Phase 1 is
-accepted when it removes at least 12 GiB from this workload with debugging
-intact. Details and caveats are in [docs/measurements.md](docs/measurements.md).
+- **Cargo's shared build directory already delivers most of the sharing.** Across
+  two repositories and two extra worktrees it compiled 60% fewer dependency
+  units and took 52.6% less time.
+- **An edit takes 5.2 s to show its result today.** That is the measured gap to
+  the 0.2 s goal, and the reason for the later phases.
+
+Phase 1 therefore builds on Cargo's shared build directory instead of writing
+its own store. It is accepted when it removes at least 12 GiB from this workload
+with debugging intact. Details and caveats are in [docs/measurements.md](docs/measurements.md).
 
 ## What is in this repository
 
@@ -108,7 +114,7 @@ before the next one starts; see the [roadmap in the design](docs/design.md#roadm
 | Phase | Content |
 | --- | --- |
 | 0 | Validate the assumptions by measurement |
-| 1 | Store and scheduler on top of the official toolchain, sharing build units |
+| 1 | Sharing on the official toolchain: Cargo's shared build directory plus quota, path remapping and a debug info policy |
 | 2 | Front end: the query system, pinned to one rustc version |
 | 3 | Development back end: single pass, shared object files, image patching |
 | 4 | Release builds |

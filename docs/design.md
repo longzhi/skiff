@@ -16,7 +16,7 @@ the project and its dependencies.
 | Goal | Meaning | Design target (not measured) |
 | --- | --- | --- |
 | Many | Develop and build many projects on one machine at the same time | Adding a project or a worktree costs only the code that is unique to it |
-| Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s from save to the first output of the new value (p50) |
+| Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s at p95 from save to the first output of the new value, with compiling, linking and program start all counted. Today's toolchain measured 5.2 s on one project. |
 | Good | Simple architecture, correct results, usable without configuration | Accepts and rejects the same programs as rustc, with the same test results; existing projects need no changes |
 | Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory. Phase 1 acceptance: on the measured workload of 53 build directories, at least 12 GiB less disk with debugging intact. A target for the later phases is not set yet. |
 
@@ -277,6 +277,15 @@ Development builds and release builds share the front end and differ in the back
 - **Standard artifacts.** The output is a standard native executable. Inline
   assembly, SIMD and profilers work with their usual semantics.
 
+Two measured facts shape how artifacts are shared. First, libraries with the
+same build-unit name often differ only in metadata, because paths of the build
+directory are recorded in it and propagate to dependents through crate hashes,
+while their object files are byte-identical. Second, swapping such libraries
+fails with E0460. Object members are therefore deduplicated by content, and a
+whole library is reused only together with the metadata identity its downstream
+was built against. With paths remapped, 99.80% of the object bytes of local code
+were identical between two worktrees.
+
 ### Release builds
 
 - The back end is LLVM. Only reachable code is given to it.
@@ -315,8 +324,13 @@ build directory of one large project by 38.85%. Generating symbols on demand
 needs Skiff's own back end and belongs to phase 3. A cruder form may be possible
 in phase 1 on the official toolchain: build dependencies without debug info by
 default, and rebuild the packages involved with debug info when the user starts
-debugging. The cost is a rebuild before the first debugging session. This has
-not been verified, and the phase 1 acceptance figure does not depend on it.
+debugging. The cost is a rebuild before the first debugging session. Measured on one project of 303 packages: with debug info for local packages
+only, the build directory was 26.8% smaller than with full debug info.
+Restoring debug info for three dependencies rebuilt 46 packages in 37 s, and
+breakpoints, variables and backtraces then worked in the debugger. Keeping both
+sets of artifacts made the directory larger than a full-debug build, so the
+superseded set has to be evicted. The phase 1 acceptance figure does not depend
+on this variant.
 
 ### Old builds
 
@@ -414,6 +428,11 @@ restarts, workers carry on, and the store is unaffected.
 ### Limits
 
 Projects on different toolchain versions or target platforms share fewer objects.
+
+The premise that concurrent builds fight over CPU was not confirmed on the
+machine measured: two projects built at once used 7.87 of 24 cores. The global
+queue matters on smaller machines and with more concurrent builds, and its value
+is unproven until measured there.
 
 ### Difference from Cargo's plan
 
@@ -602,12 +621,13 @@ Every performance figure in this document is a design target. None has been meas
   sharing were 5.78 GiB, and that is the size of the candidate artifacts, not a
   saving. The case for function granularity therefore rests on incremental speed
   and on the workspace's own code, and neither has been measured.
-- Can debug info be left out of dependencies by default on the official
-  toolchain, and rebuilt on demand? See "A phase 1 variant" under debug info.
-  Not verified.
-- Should the phase 1 store be keyed by build-unit identity or by content? On the
-  machine measured, 16 GiB of dependency artifacts had the same build-unit name
-  and different bytes. The cause is not yet verified.
+- How should the superseded artifacts be evicted when debug info is restored
+  for a dependency? Without eviction the variant uses more disk than full debug info.
+- Where do the 5.2 s between saving a change and seeing its result go: type
+  checking, code generation, linking, or starting the test? The answer decides
+  what the later phases build first. A faster linker alone may recover much of it.
+- Can several builds write to one shared build directory at the same time
+  without waiting on each other, and does sharing it work on the stable toolchain?
 - Which targets can safely share a dynamic image? The rule is not yet defined.
   Where it is off, each test binary still takes its own disk space.
 - What is a sensible default memory budget? This needs measurement on large projects.
@@ -625,7 +645,7 @@ The roadmap has five phases. Progress is decided by gates, not dates.
 flowchart TB
     p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
     g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
-    p1["Phase 1: store and scheduler<br/>content-addressed store, quota, global scheduling;<br/>on top of the official toolchain, sharing build units"]
+    p1["Phase 1: sharing on the official toolchain<br/>Cargo's shared build directory plus a thin layer:<br/>quota and eviction, path remapping, debug info policy"]
     g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact"}
     p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
     g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
@@ -635,9 +655,18 @@ flowchart TB
     p0 --> g0 --> p1 --> g1 --> p2 --> g2 --> p3 --> g3 --> p4
 ```
 
-Phase 1 sits on top of the official toolchain and delivers part of "many" and
-"frugal" at build-unit granularity. The store format is designed for function
-granularity from the start, so later phases do not need a new format. If a gate
+Phase 1 does not write its own store. Measured on the host, Cargo's shared
+build directory already compiles 60% fewer dependency units across two
+repositories and two extra worktrees, with every unit of an extra worktree
+reused. Phase 1 builds on it and adds what it lacks: a disk quota with eviction,
+consistent path remapping so that artifacts do not depend on where they were
+built, and a debug info policy. Whether several builds can write to one shared
+build directory at the same time, and whether this works on the stable
+toolchain, must be measured first.
+
+The later phases are justified by one measurement: 5.2 s from saving a change to
+seeing its result. What those phases contain depends on where that time goes,
+which has not been measured. If a gate
 is not passed, work stops for a reassessment instead of continuing.
 
 ### Measuring phase 0
