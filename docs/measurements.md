@@ -773,6 +773,80 @@ recoverable amount is not measured.
   3.711 GiB pool root, against 0.807 GiB for all shared dependencies. They are
   per worktree and are not shared by anything in phase 1.
 
+## 2026-12-08: how far a pool per lockfile reaches, and what incremental caches cost
+
+The same host. Read-only for the 53 build directories of the first scan; the
+experiment used copies in `/tmp`.
+
+### The 53 build directories, grouped
+
+All 53 still exist; 52 have the same allocated size as in the first scan. The
+workspace root and `Cargo.lock` were found for all 53. Groups use the lockfile
+as it is on disk today; the lockfile at the time of each build was not kept.
+"Estimated" below means: units with the same name (package name plus Cargo's
+16-digit build hash) are assumed interchangeable and the largest copy is kept.
+Nothing was built or compared byte by byte to confirm that.
+
+| Grouping | Measured | Estimated saving on external dependency artifacts |
+| --- | --- | --- |
+| Same `Cargo.lock` | 35 distinct lockfiles; 32 directories share one with at least one other (10 pairs, 4 groups of three) | 7.401 GiB |
+| Same `Cargo.lock` and same rustc | 11 pairs, 22 directories, holding 22.965 GiB of external artifacts; 10 of the pairs have units in common | 5.954 GiB |
+
+The pool's key also contains the Cargo version, the external package set,
+compiler flags and the debug choice, which the old directories do not record.
+None of the 53 was built by a nightly. So 22 of 53 is a count of candidates,
+not a hit rate of the tool.
+
+35 directories could be attributed to 10 repositories; the other 18 could not.
+Seven repositories have two or more directories, 32 in all, forming 163 pairs:
+12 with the same lockfile and 151 with different ones.
+
+| Pairs of directories, same rustc | Pairs | With units in common | Units in common, where any |
+| --- | --- | --- | --- |
+| Same repository, different lockfile | 151 | 51 | Median 407 units, 60.16% of each side |
+| Different repositories | 98 | 74 | Median over all pairs 14 units, 3.52% of each side |
+
+Estimated saving over the 35 attributed directories, same rustc throughout, as
+the boundary is widened:
+
+| Units may be shared | Estimated saving | Added |
+| --- | --- | --- |
+| Within a repository, same lockfile | 3.992 GiB | |
+| Within a repository, across lockfiles | 23.603 GiB | 19.611 GiB |
+| Across repositories too | 24.312 GiB | 0.709 GiB |
+
+### Incremental caches, project A, four worktrees
+
+A new pool built by the tool as in the previous section: pool root 3.704 GiB,
+of which 2.897 GiB private. Single runs.
+
+| Action | Result |
+| --- | --- |
+| Delete the incremental cache of a tree that had run `build` | 0.222 GiB freed |
+| Delete the incremental cache of the tree that had also run `test --no-run` | 0.810 GiB freed |
+| Build again, source unchanged, in either tree | 0.6 s, everything fresh; the cache did not come back |
+
+| Build after editing one leaf function | Time |
+| --- | --- |
+| Incremental cache kept | 3.710 s |
+| Incremental cache deleted beforehand | 10.593 s |
+| `CARGO_INCREMENTAL=0` throughout | 8.939 s |
+
+With `CARGO_INCREMENTAL=0` a tree built from nothing in 9.676 s and its private
+directory was 0.221 GiB instead of 0.448 GiB.
+
+### What it shows
+
+- **A pool per lockfile cannot reach 12 GiB on this workload.** Its estimated
+  ceiling is 5.954 GiB.
+- **The boundary that matters is the lockfile, not the repository.** Sharing
+  units across lockfiles inside one repository is estimated at 19.611 GiB more;
+  going across repositories adds 0.709 GiB to that. Both are estimates from
+  unit names and need real builds to confirm.
+- **Deleting the incremental cache of an idle worktree is cheap**: nothing is
+  rebuilt until the next edit, which then took about 7 s longer, once.
+- **Turning incremental compilation off costs every edit**: 8.9 s against 3.7 s.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
