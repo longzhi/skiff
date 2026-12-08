@@ -1,0 +1,16 @@
+# Cargo build output
+target/
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python
+__pycache__/
+*.pyc
+
+# Scan results are machine-specific; do not commit them by accident
+/scan-*.json
+/out.json

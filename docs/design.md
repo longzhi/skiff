@@ -1,0 +1,673 @@
+# Skiff design
+
+**Status: design stage.** Nothing described here is implemented yet. Every
+performance figure in this document is a design target. What has actually been
+measured so far, all of it about today's toolchain, is in
+[measurements.md](measurements.md).
+
+Skiff is a design for a Rust build engine. One engine replaces the three front
+ends that run side by side during development, and every project on the machine
+shares one content-addressed store. The aim is that build time and resource use
+depend on what changed and on the code actually used, not on the total size of
+the project and its dependencies.
+
+## Goals: many, fast, good, frugal (多快好省)
+
+| Goal | Meaning | Design target (not measured) |
+| --- | --- | --- |
+| Many | Develop and build many projects on one machine at the same time | Adding a project or a worktree costs only the code that is unique to it |
+| Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s from save to the first output of the new value (p50) |
+| Good | Simple architecture, correct results, usable without configuration | Accepts and rejects the same programs as rustc, with the same test results; existing projects need no changes |
+| Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory; disk use an order of magnitude below today's |
+
+### Problems today
+
+- The same code is analysed three times. rust-analyzer, `cargo check` and
+  `cargo build` each do the work and reuse nothing from one another.
+- Every public non-generic function of every dependency is compiled. The linker
+  discards what was not needed.
+- Every project and every worktree has its own `target` directory. The same
+  dependency is stored many times, and old artifacts are never cleaned up.
+- Debug info and statically linked test executables take a large share of the disk.
+- Concurrent builds each try to use every CPU core and slow one another down.
+
+### Non-goals
+
+- Changing the semantics of the Rust language.
+- Replacing Cargo's dependency resolution, registries or lockfile.
+- Producing better optimised code than LLVM. Release builds keep using LLVM.
+- Embedded and WebAssembly targets, in the first phases.
+
+## Three rules
+
+The whole design follows from three rules.
+
+1. **All state lives in the store.** Every analysis result and artifact is kept
+   in one content-addressed, immutable, machine-wide store. Processes own no
+   state and can be killed and restarted at any time.
+2. **All work is triggered by a demand.** There is no "build the whole project"
+   action. There are demands: run a test, answer an editor query, serve a
+   debugger request. The semantic check covers all code in the current
+   configuration and its results are shared machine-wide. Machine code is
+   generated only for the code a demand can reach.
+3. **Resources are budgets handed out by a scheduler.** CPU, memory and disk are
+   machine-wide budgets. One scheduler per machine assigns them to the tasks of
+   all projects.
+
+Three consequences:
+
+- Editor support, checking, compiling and debug info are different queries on the
+  same dependency graph. Analysis happens once.
+- Dependency code that is never used gets no machine code. Its semantic check
+  happens once per machine.
+- Adding a project adds only the work and storage that are unique to it.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    cli["Command line<br/>cargo-compatible commands"]
+    editor["Editor<br/>language server protocol"]
+    debugger["Debugger<br/>symbols on demand"]
+    tests["Tests<br/>only the affected ones"]
+    sched["Scheduler (one per machine)<br/>global queue, priorities, CPU and memory budgets, single flight"]
+    subgraph workers["Workers (several per project, disposable)"]
+        fe["Front end<br/>on-demand queries, per function<br/>check everything, generate on demand"]
+        be["Back end<br/>development: single pass<br/>release: LLVM"]
+        art["Artifacts<br/>image patching<br/>shared object files"]
+        ex["Executors<br/>proc-macro sandbox<br/>traced build scripts"]
+    end
+    store[("Store (the only state on the machine)<br/>analysis results, machine code, build-script output, test results<br/>content-addressed, immutable, memory-mapped, disk quota")]
+    official["Official toolchain<br/>reference, full diagnostics, fallback"]
+    cli --> sched
+    editor --> sched
+    debugger --> sched
+    tests --> sched
+    sched -->|dispatch| workers
+    workers <-->|read and write| store
+    workers -.->|fallback and comparison| official
+```
+
+Demands enter through four kinds of client. The scheduler hands tasks to workers
+by priority and budget. Workers read existing results from the store and write
+new ones back. When a worker meets something Skiff does not support, it passes
+the request to the official toolchain.
+
+## The store
+
+The store is the only state on the machine. All projects and all worktrees share it.
+
+### Content addressing
+
+The key of an object is the hash of all its inputs: source content, compiler
+options, target platform and engine version. Equal keys mean equal content, so an
+object is never modified after it is written.
+
+The granularity is the function, not the crate. When two projects enable
+different features, or use a different version of some downstream dependency,
+the functions that are not affected still hit.
+
+### Deciding reuse
+
+Whether a cached result can be reused depends on every input that the query
+which produced it actually read. It does not depend on a boundary between
+"interface" and "implementation" drawn in advance.
+
+- **Record inputs per query.** Each query records every input it read and that
+  input's hash. The result is reused only if none of them changed.
+- **Items inside function bodies are items.** A function body can define an
+  `impl`, and an `impl` is global. A function body cannot be treated as an
+  implementation detail as a whole.
+- **Record negative results.** Method lookup depends on the set of candidate
+  impls. "There was no other candidate at the time" is an input too.
+- **Cache type checking and code generation separately.** They read different
+  inputs and can hit independently.
+- **Optimisation facts are inputs.** In release builds, the machine code of a
+  caller can depend on optimisation facts about a callee that was not inlined.
+
+In development builds, the machine code of a caller usually reads only the
+signature of the callee and the layout of the types involved. Editing one
+function body therefore usually invalidates only that function's machine code.
+This is an outcome of recording inputs, not a rule fixed in advance.
+
+### Lock-free and crash-safe
+
+- An object is written to a temporary file and then renamed atomically. Two
+  processes writing the same key write the same content, so no lock is needed.
+- The current state of a project is a root pointer to a set of objects. Updating
+  it is one atomic switch.
+- A process can be killed at any moment and the store stays consistent. At most
+  the object being written is lost.
+
+### Quota and eviction
+
+Disk use has a hard limit. When it is reached, the least recently used objects
+are evicted. Any object can be regenerated from source, so eviction affects
+speed, never correctness.
+
+### Memory mapping
+
+Objects can be memory-mapped and read without deserialisation. Processes that map
+the same file share the same physical memory, so the engine's resident memory is
+a reclaimable cache.
+
+### Incremental correctness
+
+The worst incremental-compilation bug is a stale result used without an error.
+Three rules guard against it:
+
+- A query is a pure function and can read inputs only through recorded
+  interfaces. Dependencies are recorded by those interfaces automatically, not
+  declared by hand, so code that forgets one cannot be written.
+- Equal inputs must produce byte-identical output, independent of parallelism and
+  execution order.
+- When idle, the engine recomputes randomly chosen cached objects and compares
+  them. A difference is reported as an engine bug.
+
+## Front end
+
+The front end is a demand-driven query system that serves the editor, checking
+and compilation at once.
+
+### One engine for editor, check and build
+
+Completion and navigation in the editor, checking on save and compiling before a
+run all read the same analysis results. Dependencies are tracked per function. A
+crate is a namespace, not a unit of compilation.
+
+### Check everything, generate on demand
+
+The semantic check covers all code in the current configuration. Machine code is
+generated only for reachable code.
+
+- **Finish the full check before reporting success.** Before a build reports
+  success or starts the program, the engine must hold the complete semantic check
+  for the current configuration, including dependency functions that are never called.
+- **Share check results machine-wide.** Results are cached per function. A check
+  that one project completed, and that is still valid, is reused by every other
+  project. Each machine checks a given dependency once.
+- **Generate machine code by reachability.** Besides direct calls, reachability
+  covers function pointers, vtables, drop glue, exported symbols and
+  link-section registrations.
+- **The editor may get partial results early.** Completion, navigation and
+  errors in the current file do not wait for the full check.
+- **Expand every macro.** Each referenced crate is parsed in full and all its
+  macros are expanded, including those inside function bodies, because they can
+  expand to an `impl`.
+
+The Rust project's [Fast Builds roadmap](https://goals.rust-lang.org/2026/roadmap-fast-builds.html)
+lists "crate slicing", compiling only the parts of a crate that are needed, as a
+future direction and cites experiments showing build-time improvements of 1.4x
+to 30x. That figure is the roadmap's, not a Skiff measurement, and it
+corresponds to the "generate on demand" half only.
+
+### Reusing the semantic core
+
+Trait solving, type layout, pattern exhaustiveness and lexing use the libraries
+that rustc and rust-analyzer already share. Eight of them are published on
+crates.io under the `ra-ap-rustc_*` prefix; see the
+[rustc dev guide](https://rustc-dev-guide.rust-lang.org/solve/sharing-crates-with-rust-analyzer.html).
+
+Type layout must match rustc bit for bit, because the result of `size_of` feeds
+back into the type system. A different layout would change what type-checks.
+
+These libraries cover algorithms. The full chain from name resolution and type
+inference to MIR construction and borrow checking has to be written for Skiff,
+and it is the part that is hardest to keep aligned with rustc. A front end that
+emits one lifetime constraint too few can accept a wrong program even when it
+calls the same solver.
+
+### Pinning a rustc version
+
+The first phases align with one fixed rustc version. Cases that must pass and
+cases that must be rejected are both verified, and the supported scope is stated
+from those results. Following new versions comes after that.
+
+### Narrowing rechecks when impls change
+
+- Impls are indexed by trait and receiver type. Blanket impls are tracked separately.
+- Every method lookup and trait solve records the index entries it read,
+  including "no candidate".
+- When an impl is added or removed, only queries that read a related index entry
+  are redone. If the result of a solve is unchanged, nothing propagates to callers.
+- A widely applicable blanket impl can still cause a large recheck.
+
+### The standard library
+
+The standard library is compiled from source once and stored for the whole
+machine. rustc's precompiled standard library uses an internal format with no
+stability guarantee, so the engine cannot read it. The long-term risk this
+creates is listed under risks.
+
+### Diagnostics
+
+The engine shows its own diagnostic immediately, then runs rustc in the
+background and replaces it with rustc's full diagnostic. A large share of builds
+during development end in an error, so the speed and quality of the error path
+matter as much as those of the success path.
+
+## Back end and artifacts
+
+Development builds and release builds share the front end and differ in the back end.
+
+### Development builds
+
+- **Single-pass back end.** Machine code is generated directly from the
+  intermediate representation, without LLVM. The candidate is the TPDE framework.
+  Its [paper](https://arxiv.org/abs/2505.22610) reports compiling 8x to 24x
+  faster than LLVM -O0 on SPECint 2017 with comparable run-time performance, for
+  x86-64 and AArch64.
+- **Minimal inlining.** Only tiny functions are inlined. This buys test run-time
+  speed for almost no compile time.
+- **Patch, then restart.** Every function has its own slot in the image. After a
+  change the engine produces a complete, consistent new image, updating machine
+  code, relocations, unwind and cleanup tables, line tables and the build ID
+  together, and publishes it atomically for the next launch. The first versions
+  do not modify a running process.
+- **Shared object files.** The object files of dependencies are stored once per
+  machine. Each program takes the same object files from the store and links its
+  executable from its own link manifest, with the same link behaviour as the
+  official toolchain.
+- **Shared dynamic image (optional).** Targets whose behaviour is known not to
+  change can go further and share one dynamic image, with tests and executables
+  as thin shells that refer to it. Programs that locate resources relative to
+  their own module, and libraries that rely on the linker to collect
+  registrations (such as `linkme`), can behave differently under dynamic linking
+  and do not use it.
+- **Standard artifacts.** The output is a standard native executable. Inline
+  assembly, SIMD and profilers work with their usual semantics.
+
+### Release builds
+
+- The back end is LLVM. Only reachable code is given to it.
+- Optimised machine code is cached per function cluster. A cluster is a function
+  plus every function inlined into it. A change re-optimises only the clusters
+  that contain it. If a callee that was not inlined supplied optimisation facts
+  to the caller, those facts are part of the cluster's inputs.
+- During the transition, release builds are done by the official toolchain. See
+  correctness and verification.
+
+### Later optimisation
+
+Generic instances with the same layout, such as `Vec<u32>` and `Vec<i32>`, can
+be merged before machine code is generated. The gain is compile time and binary
+size at no run-time cost. The normalisation rules are intricate and an easy
+source of subtle bugs, so this waits until the core is stable.
+
+## Debug info on demand
+
+Executables carry no full debug info. The engine generates it when a debugger asks.
+
+- An executable contains a build ID and line tables. Line tables serve panic backtraces.
+- The engine runs a local symbol service. On Linux it speaks the debuginfod
+  protocol: the debugger sends the program's build ID and receives the matching
+  debug symbols on demand; see
+  [Ubuntu's description](https://ubuntu.com/server/docs/how-to/debugging/about-debuginfod/).
+  On Windows it speaks the symbol server protocol.
+- On a request, the engine generates symbols from the analysis results in the
+  store, and only the part that was requested.
+- Most builds are never debugged. Those builds pay neither time nor disk for debug info.
+
+After a new image is published, the symbols of the old image remain available by
+its build ID until they are evicted, so crash reports from an older build can
+still be symbolised. The corresponding mechanism on macOS is not yet confirmed
+and is listed as an open question.
+
+## Macros, build scripts and C dependencies
+
+All three are "run an arbitrary program and take its output". They are cached by
+input in the same way.
+
+### Procedural macros
+
+- They run in a deterministic sandbox (WebAssembly). Equal input gives equal
+  output, and expansions are cached by input.
+- A macro that needs to read a file or an environment variable does so through a
+  controlled sandbox interface. What it read becomes part of the cache key.
+- A macro that needs the network or a database, such as one that validates SQL
+  at compile time, runs natively and is not cached.
+
+### Build scripts
+
+- A build script is compiled by the development back end and run natively. The
+  engine traces the files and environment variables it actually reads and uses
+  them as the cache key.
+- Its output, generated code and compiled static libraries alike, goes into the
+  machine-wide store and is shared across projects.
+- Many build scripts probe compiler features by invoking rustc. The engine
+  provides a rustc-compatible command-line entry point to answer those probes.
+
+### C dependencies
+
+The C code in crates such as `ring` and `zstd-sys` is compiled by the system C
+compiler. The engine does not speed up C compilation. It only guarantees that
+the same input is compiled once per machine. C object files go into the store
+and are linked from each program's manifest like any other object file.
+
+## Many projects: the scheduler
+
+The scheduler is one lightweight process per machine. Its job is to let many
+projects work at once without dragging one another down.
+
+### Global queue and priorities
+
+The tasks of all projects enter one queue, and CPU is assigned by priority.
+
+| Priority | Task | Constraint |
+| --- | --- | --- |
+| 1 | A request the user is waiting for (run, test) | Runs immediately |
+| 2 | Editor queries | Run immediately |
+| 3 | Background full check of the workspace | Uses only what the budget leaves over |
+| 4 | Idle spot-checks of the cache | Leftover budget only; paused on battery |
+
+### Single flight
+
+When two tasks need the same object, it is computed once and the other task
+waits for the result. The most common case is two projects using the same
+dependency for the first time at the same moment.
+
+### Machine-wide memory budget
+
+The scheduler decides from the budget how many workers run at once. Shared
+objects are memory-mapped and take physical memory once. A dependency used by
+ten projects is in memory once.
+
+### Worktrees
+
+Worktrees of one repository differ only in the functions that were changed.
+Everything else is shared. Several AI agents working in parallel, each in its
+own worktree, is exactly this situation.
+
+On the one machine measured so far, 72% of the byte-identical duplication across
+build directories was between build directories of the same repository. This is
+the largest confirmed opportunity.
+
+A small test (cargo 1.97, Linux, one tiny package) showed what it takes to share
+a workspace's own code as well. By default the artifacts of the same local
+source in two worktrees have the same file name and different content, because
+they embed each worktree's absolute path. With the path prefix remapped, the
+object code is byte-identical. With incremental compilation also turned off, the
+whole library file is byte-identical. Dependencies need none of this: the same
+registry dependency built in two repositories was byte-identical as is.
+
+Local code can therefore be shared between worktrees if its artifacts embed no
+absolute paths and the store addresses object code rather than archive files.
+Both measurements are in [measurements.md](measurements.md).
+
+### The scheduler itself
+
+The scheduler holds no state that cannot be recovered. If it crashes it
+restarts, workers carry on, and the store is unaffected.
+
+### Limits
+
+Projects on different toolchain versions or target platforms share fewer objects.
+
+### Difference from Cargo's plan
+
+Cargo's [cross-workspace cache goal](https://goals.rust-lang.org/2026/cargo-cross-workspace-cache.html)
+shares at build-unit granularity, plans a nightly experiment in 2026, and in its
+first version covers only crates without build scripts or proc macros. Skiff
+shares at function granularity and covers build-script output.
+
+## Tests
+
+After each change only the affected tests are rerun, because in large projects
+running tests often takes longer than compiling.
+
+- The engine records the set of functions each test can reach. After a function
+  changes, only tests whose set contains it need to run again.
+- Unaffected tests reuse their previous result, and the report says so.
+- A test that reads files, environment variables, the network or the clock has
+  inputs outside the dependency graph. It runs every time by default.
+- Doc tests are treated like other tests: extra roots, code generated by
+  reachability, sharing the object files in the store.
+- A full run is always available and is the default in CI.
+
+## Correctness and verification
+
+Skiff is another implementation of Rust. Its agreement with rustc is established
+by continuous comparison. Today there is a verification plan and no proof.
+
+### rustc as the referee
+
+- On the few thousand most downloaded crates on crates.io, two results are
+  compared automatically: whether the crate is accepted, and whether its tests
+  pass. Any difference is an engine bug.
+- rustc's own test suite, with tens of thousands of cases and expected outcomes,
+  is a second exam.
+- The first phases pin one rustc version and compare both cases that must pass
+  and cases that must be rejected. After alignment, Skiff follows nightly daily:
+  nightly is 6 to 12 weeks ahead of stable, which is the time available for fixes.
+
+### Reproduced counterexamples
+
+The first review reproduced three counterexamples on macOS ARM64 with rustc
+1.98.0. They are acceptance cases in this repository
+([acceptance/](../acceptance/README.md)) and were reproduced again there on
+Linux with cargo 1.97.0.
+
+| No. | What is done | What rustc does | What the design must do |
+| --- | --- | --- | --- |
+| 1 | Add `impl B for S {}` inside the body of a function that is never called. No signature changes. | `S.tag()` in another function, legal before, fails with E0034 because there are now two candidate methods. | Decide reuse from the inputs each query read. Treat items inside function bodies as items. |
+| 2 | The application calls only `ok()` of a dependency. A private, never-called function in the dependency is changed to return the wrong type. | `cargo run` fails with E0308. The program does not start. | Finish the full semantic check before reporting success or starting the program. |
+| 3 | Link one C object file statically and dynamically, and ask `dladdr` which image an internal static variable belongs to. | Static linking reports the main program. Dynamic linking reports the shared library. | Link from each program's own manifest by default. Use a dynamic image only for targets whose behaviour is unchanged. |
+
+### The minimal experiment
+
+The riskiest goal is the part of "good" that says build results match rustc. Two
+packages are enough to test it.
+
+1. Turn counterexamples 1 and 2 into cases.
+2. Build the legal version A, the broken version B, and the restored version A, in that order.
+3. At each step compare three things: clean rustc, clean Skiff, and Skiff reusing the cache from the previous step.
+4. Check the exit status, whether the program started, and its output.
+
+A failure of clean Skiff means the front end is wrong. A failure only of cached
+Skiff means a stale cache entry was used. `acceptance/run.py` implements the
+reference side of this experiment.
+
+### Acceptance case for image patching
+
+Make a function outgrow its slot, add a local variable with a `Drop`
+implementation, and trigger a panic. Check three things: the destructor runs
+exactly once, the line numbers in the backtrace and at breakpoints are right,
+and crash reports from the old build still find the old symbols.
+
+### Transition
+
+- Development builds use Skiff. Release builds and CI use the official
+  toolchain. Shipped binaries are not affected by Skiff bugs.
+- The same tests run on both paths. A different result is a bug.
+- Release builds move to Skiff when the comparison pass rate reaches a threshold
+  that is still to be set.
+
+### Whole-request fallback
+
+When Skiff meets an unsupported target, an unsupported language feature or an
+internal error, it completes the request with the official toolchain and says
+why. The user is never stuck.
+
+### Explaining rebuilds
+
+Every recomputation can give its chain of causes, for example: function A was
+rebuilt because the layout of type T changed, because the type of field f was
+edited. The dependency graph already records these relations, so printing them
+costs nothing extra.
+
+## Compatibility and scope
+
+Existing projects work without any configuration change, and leaving is always possible.
+
+### Promises
+
+- **Semantics.** The full semantic check for the current configuration finishes
+  before a build reports success or starts the program. Programs are accepted
+  and rejected as rustc accepts and rejects them.
+- **Linking.** By default each executable is linked from the program's own link
+  manifest, with the behaviour of the official toolchain.
+- **Command line.** Cargo's commands and arguments (`build`, `run`, `test`, `check`).
+- **Configuration.** The existing `Cargo.toml`, `Cargo.lock` and
+  `.cargo/config.toml` are read. No new configuration file is needed.
+- **Editors.** Standard language server protocol. Any editor that supports it works.
+- **Debugging and profiling.** Native tools, no plugins.
+- **Leaving.** Deleting the store returns you to the official toolchain. The
+  project itself was never modified.
+
+### Scope of the first phases
+
+| Item | Supported first | Otherwise |
+| --- | --- | --- |
+| Operating systems and architectures | Linux, macOS and Windows on x86-64 and AArch64 | Fall back to the official toolchain |
+| Language features | Stable Rust, plus the unstable features the standard library itself uses | Nightly features in user code: best effort, otherwise fall back |
+| Build types | Development builds and tests | Release builds are done by the official toolchain during the transition |
+| Cross-compilation | Not supported | Fall back to the official toolchain |
+
+## What is reused
+
+Skiff writes the query system, the store, the scheduler and artifact patching
+itself. Everything else reuses existing work where it can.
+
+| Part | Existing work | Use |
+| --- | --- | --- |
+| Semantic core | The [`ra-ap-rustc_*` libraries](https://rustc-dev-guide.rust-lang.org/solve/sharing-crates-with-rust-analyzer.html): trait solving, type layout, pattern analysis, lexing | Direct dependency |
+| Front-end architecture | rust-analyzer's demand-driven incremental query architecture | As a model, completed to the precision a compiler needs |
+| Development back end | The [TPDE](https://arxiv.org/abs/2505.22610) single-pass back-end framework | Adapted to Skiff's intermediate representation |
+| Release back end | LLVM | Used directly |
+| Linking | Wild or mold | Embedded, to produce executables and images |
+| Dependency resolution | Cargo | Called as a library |
+| Symbol service | The [debuginfod](https://ubuntu.com/server/docs/how-to/debugging/about-debuginfod/) protocol and the Windows symbol server protocol | Server side implemented by Skiff |
+| Verification | rustc's test suite and the crates on crates.io | Reference for comparison |
+
+### Relation to the official roadmap
+
+Several items on the Rust project's
+[Fast Builds roadmap](https://goals.rust-lang.org/2026/roadmap-fast-builds.html)
+point the same way as Skiff: an experimental TPDE compilation option, the
+parallel front end, Relink Don't Rebuild, target directory size reduction,
+incremental linking with Wild, crate slicing, and better build parallelisation.
+They improve the existing architecture one item at a time, spread over 2026 and later.
+
+Skiff differs in three ways: the unit is the function rather than the crate, the
+editor and the compiler share one engine, and resources are managed per machine
+rather than per project. Skiff can benefit from, or reuse, every piece of that
+official work.
+
+## Limits, risks and open questions
+
+Every performance figure in this document is a design target. None has been measured.
+
+### Limits of the performance promises
+
+| Operation | Cost |
+| --- | --- |
+| Editing a function body | Proportional to the size of the change |
+| Editing a type definition, adding or removing a trait impl, editing a macro | Proportional to the number of affected functions. Changing a widely used type is still slow. |
+| First build | At least one full semantic check of every referenced crate, once per machine and configuration. C dependencies must be compiled the first time. |
+| Type checking | A single function is not checked faster than by rustc, since the solver is the same. The gain is checking fewer functions. |
+| Release builds | Optimisation is still done by LLVM. The gain on a first build is limited. |
+| Disk saved by sharing alone | On the one machine measured, byte-identical files duplicated across build directories were 14.4% of the build output. The order-of-magnitude disk target depends mostly on the other mechanisms: no debug info on disk, no statically linked copy per test, no separate incremental cache. |
+
+### Risks
+
+| Risk | Consequence | Response |
+| --- | --- | --- |
+| Behaviour differs from rustc | A program passes in development and fails at release, or the reverse | Continuous comparison. Release builds use the official toolchain during the transition. |
+| The standard library is coupled to compiler internals | Any Rust release can require an engine update. The interfaces of the shared libraries are unstable too. | Follow nightly daily and learn of breakage 6 to 12 weeks ahead |
+| Front-end precision | An editor-grade front end may say "unknown". A compiler may not. | This is the largest piece of engineering. Progress is measured by the comparison pass rate. |
+| The single-pass back end and image patching are young | Less mature than the other parts | Fall back to unoptimised LLVM and ordinary linking |
+| Memory use | A compiler needs more information than an editor | Machine-wide budget plus memory mapping. Must be measured. |
+| Development and release paths differ | Two back ends can behave differently. Targets that use the dynamic image add a second link mode. | The same tests run on both paths |
+| Background work costs power | Background checks and spot-checks work against "frugal" | Leftover budget only, paused on battery |
+
+### Open questions
+
+- How much does function granularity add to cross-project sharing? On the one
+  machine measured, 82.7% of dependency records also appeared in another
+  repository's lockfile, while byte-identical artifacts confirmed between
+  different repositories were 0.69 GiB out of 189 GiB. The gap is what
+  function-level sharing is meant to close, and how much of it can be closed is
+  unknown until phase 2. A cheaper estimate may be possible earlier by comparing
+  the functions of one crate version built under different feature sets.
+- Which targets can safely share a dynamic image? The rule is not yet defined.
+  Where it is off, each test binary still takes its own disk space.
+- What is a sensible default memory budget? This needs measurement on large projects.
+- At what comparison pass rate do release builds move to Skiff?
+- What mechanism provides debug symbols on demand on macOS?
+- What mechanism traces the files a build script reads, on each of the three operating systems?
+- Should prebuilt dependency analysis be downloadable? If so, how are signing and trust designed?
+- Package name: `skiff` is taken on crates.io. The published package and command names are undecided.
+
+## Roadmap
+
+The roadmap has five phases. Progress is decided by gates, not dates.
+
+```mermaid
+flowchart TB
+    p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
+    g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
+    p1["Phase 1: store and scheduler<br/>content-addressed store, quota, global scheduling;<br/>on top of the official toolchain, sharing build units"]
+    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once"}
+    p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
+    g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
+    p3["Phase 3: development back end<br/>single-pass back end, shared object files, image patching,<br/>symbol service, affected-tests-only"]
+    g3{"Gate: the image-patching acceptance case passes;<br/>the 0.2 s target is reported as p50 and p95"}
+    p4["Phase 4: release builds<br/>LLVM path with function-cluster caching;<br/>takes over releases once the comparison passes"]
+    p0 --> g0 --> p1 --> g1 --> p2 --> g2 --> p3 --> g3 --> p4
+```
+
+Phase 1 sits on top of the official toolchain and delivers part of "many" and
+"frugal" at build-unit granularity. The store format is designed for function
+granularity from the start, so later phases do not need a new format. If a gate
+is not passed, work stops for a reassessment instead of continuing.
+
+### Measuring phase 0
+
+Phase 0 answers two questions with two read-only measurements.
+
+- **How much duplication is on this machine?** `tools/skiff_scan.py` walks the
+  existing projects and reports how many copies of each dependency are on disk,
+  how many of them are the same build unit, and whether the duplication is
+  between worktrees of one repository or between repositories.
+- **How much does skipping machine code save?** On the largest real project, run
+  the two lines below and compare the time and the size of `target`.
+
+```
+cargo clean && time cargo check --all-targets && du -sh target
+cargo clean && time cargo test --no-run && du -sh target
+```
+
+Both give an upper bound on the potential. Neither can verify the 0.2 s target.
+
+### Measuring the 0.2 s target
+
+Fix the machine and the toolchain. Change the return value of a leaf function.
+Start timing at the save and stop when the process first prints the new value.
+Measure with one worktree and with four concurrent worktrees, and report p50 and p95.
+
+### Phase 1 acceptance experiment
+
+1. Two independent repositories build a common dependency in the same
+   configuration, concurrently, for the first time. Verify that it is compiled
+   once and stored once.
+2. Enable a feature that affects function A in only one of the projects. Verify
+   that the type check of function B still hits. If the code-generation inputs of
+   B are also the same, its machine code should hit too. This step waits for
+   function granularity.
+3. Compare each project with its own clean rustc build.
+
+The first milestone publishes four numbers.
+
+| Number | Meaning |
+| --- | --- |
+| Actual compilations of a common dependency | The target is one per configuration |
+| Physical disk added by the second project | Should be only what is unique to it |
+| Foreground wait with four concurrent worktrees | Shows whether scheduling protects the foreground |
+| Share of requests that fell back to the official toolchain | Shows the supported scope |
+
+## First review
+
+The first review recommended keeping the core design: one store and one
+scheduler per machine, and each computation executed once. It raised eight
+points, three of them with reproduced counterexamples. All eight are
+incorporated above. Details are in [review-01.md](review-01.md).

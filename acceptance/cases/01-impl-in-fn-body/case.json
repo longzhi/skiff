@@ -1,0 +1,7 @@
+{
+  "title": "An impl written inside a function body takes effect globally",
+  "why": "Adding `impl B for S {}` inside a function that is never called makes `S.tag()` in another function ambiguous (E0034). Neither function's signature changes, so a cache keyed only on signatures and layouts would wrongly reuse the old result.",
+  "requires": "Reuse must be decided from the inputs each query actually read. Items defined inside function bodies are items.",
+  "run_in": ".",
+  "steps": ["a", "b", "a"]
+}

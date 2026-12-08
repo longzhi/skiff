@@ -1,0 +1,32 @@
+{
+  "recorded_with": "cargo 1.97.0 (c980f4866 2026-06-30)",
+  "steps": [
+    {
+      "exit_code": 0,
+      "started": true,
+      "stdout": [
+        "A"
+      ],
+      "error_codes": [],
+      "variant": "a"
+    },
+    {
+      "exit_code": 101,
+      "started": false,
+      "stdout": [],
+      "error_codes": [
+        "E0034"
+      ],
+      "variant": "b"
+    },
+    {
+      "exit_code": 0,
+      "started": true,
+      "stdout": [
+        "A"
+      ],
+      "error_codes": [],
+      "variant": "a"
+    }
+  ]
+}

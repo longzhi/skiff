@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Python scripts compile
+        run: python3 -m py_compile tools/skiff_scan.py acceptance/run.py
+      - name: Acceptance cases, clean builds
+        run: python3 acceptance/run.py --mode clean
+      - name: Acceptance cases, cached builds
+        run: python3 acceptance/run.py --mode cached
+      - name: Acceptance case 03, link modes
+        run: sh acceptance/cases/03-image-identity/demo.sh

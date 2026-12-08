@@ -1,0 +1,129 @@
+# Skiff
+
+A Rust build engine designed around four goals: **many, fast, good, frugal** (多快好省).
+
+> **Status: design stage.** There is no build engine in this repository yet.
+> It holds the design, its first review, runnable acceptance cases, and a
+> measurement tool. Every performance figure in the design is a target, not a
+> measurement.
+
+A skiff is a small, light boat. The name says what the project is after.
+
+## The problem
+
+Rust builds are slow and use a lot of disk, and it gets worse with every project
+you add to a machine:
+
+- The same code is analysed three times, by rust-analyzer, `cargo check` and
+  `cargo build`, and none of them reuses the others' work.
+- Every project and every worktree keeps its own `target` directory with its own
+  copy of every dependency.
+- Concurrent builds each try to use every CPU core.
+
+## The idea
+
+Three rules, from which the rest of the [design](docs/design.md) follows:
+
+1. **All state lives in one store.** A content-addressed, immutable store shared
+   by every project and worktree on the machine. Processes own nothing and can be
+   killed at any time.
+2. **All work is triggered by a demand.** Run a test, answer an editor query,
+   serve a debugger. The semantic check covers everything and is shared
+   machine-wide. Machine code is generated only for what a demand can reach.
+3. **Resources are budgets handed out by one scheduler.** CPU, memory and disk
+   are managed per machine, not per project.
+
+| Goal | Meaning |
+| --- | --- |
+| Many | Many projects and worktrees on one machine at once. A new one costs only what is unique to it. |
+| Fast | Time from saving a change to seeing its result. |
+| Good | Simple architecture, the same accept/reject results as rustc, no configuration changes. |
+| Frugal | Hard machine-wide limits on disk and memory. |
+
+Skiff is not a new language and does not replace Cargo's dependency resolution.
+The plan is to reuse the libraries rustc and rust-analyzer already share, a
+single-pass back end for development builds, LLVM for release builds, and rustc
+itself as the referee for correctness.
+
+## What the first measurement says
+
+One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
+189.48 GiB of build output.
+
+- 82.7% of dependency records in one repository also appear in another
+  repository's lockfile.
+- Byte-identical files duplicated across build directories add up to 27.34 GiB,
+  14.4% of the output. 72% of that is between build directories of the same
+  repository. Only 0.69 GiB is confirmed to be between different repositories.
+
+Sharing identical artifacts is worth doing and is modest on its own. The gap
+between "same version in the lockfile" and "same bytes on disk" is what
+function-level sharing is meant to close, and that is not yet measured. Details
+and caveats are in [docs/measurements.md](docs/measurements.md).
+
+## What is in this repository
+
+| Path | What it is |
+| --- | --- |
+| [docs/design.md](docs/design.md) | The design: store, front end, back end, scheduler, verification, roadmap |
+| [docs/review-01.md](docs/review-01.md) | The first review and how the design answered each point |
+| [docs/measurements.md](docs/measurements.md) | What has actually been measured so far |
+| [acceptance/](acceptance/README.md) | Counterexamples from the review as runnable cases, with a runner |
+| [tools/skiff_scan.py](tools/skiff_scan.py) | Read-only scan of duplicated build output on your machine |
+| [crates/skiff-cli](crates/skiff-cli) | Placeholder for the `skiff` command. It builds nothing yet and says so. |
+
+## Try it
+
+Measure the duplication on your own machine. The script only reads; it never
+modifies or deletes anything.
+
+```
+python3 tools/skiff_scan.py ~/code
+```
+
+Run the acceptance cases against the reference toolchain:
+
+```
+python3 acceptance/run.py --mode clean
+python3 acceptance/run.py --mode cached
+```
+
+## Roadmap
+
+Progress is decided by gates, not dates. Each phase has a gate that must pass
+before the next one starts; see the [roadmap in the design](docs/design.md#roadmap).
+
+| Phase | Content |
+| --- | --- |
+| 0 | Validate the assumptions by measurement |
+| 1 | Store and scheduler on top of the official toolchain, sharing build units |
+| 2 | Front end: the query system, pinned to one rustc version |
+| 3 | Development back end: single pass, shared object files, image patching |
+| 4 | Release builds |
+
+## How to help
+
+At this stage the most useful contributions are evidence and objections:
+
+- Run `tools/skiff_scan.py` and share the numbers (see [CONTRIBUTING.md](CONTRIBUTING.md) for what to redact).
+- Find a counterexample to the design and turn it into an acceptance case.
+- Review the design. The first review changed it in eight places.
+
+## Relationship to the Rust project
+
+Skiff is an independent project. It is not affiliated with or endorsed by the
+Rust Project or the Rust Foundation. It depends on their work throughout, and
+the official toolchain remains the reference for what a correct build is.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in this project by you, as defined in the Apache-2.0 license,
+shall be dual licensed as above, without any additional terms or conditions.

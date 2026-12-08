@@ -1,0 +1,7 @@
+{
+  "title": "A type error in dependency code that is never called still fails the build",
+  "why": "The application calls only `dep::ok()`. Changing a private, never-called function in the dependency to return the wrong type makes `cargo run` fail with E0308, and the program does not start. An engine that checks only reachable code would accept the program and run it.",
+  "requires": "The full semantic check for the current configuration must finish before a build reports success or starts the program. Machine code may still be generated on demand.",
+  "run_in": "app",
+  "steps": ["a", "b", "a"]
+}

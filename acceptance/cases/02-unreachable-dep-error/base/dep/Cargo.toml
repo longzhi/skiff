@@ -1,0 +1,5 @@
+[package]
+name = "case02-dep"
+version = "0.0.0"
+edition = "2021"
+publish = false
