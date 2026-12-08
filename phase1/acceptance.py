@@ -353,6 +353,53 @@ def main():
     check([r["stdout"].strip() for r in rows] == ["42", "43"]
           and all(r["role"] == "reader" and r["pool"] == first["pool"] for r in rows),
           "afterwards both read the same generation and print their own value", rows)
+
+    # A debugger started somewhere else, with and without the generated file.
+    offset(trees[0], 3)
+    row = pool_run(pool, trees[0], "build", extra=["--debug-deps", "fixture-ext"])
+    program = Path(row["target"]) / "debug" / "fixture-app"
+    for debugger, option, name in (("gdb", "-x", "gdbinit"), ("lldb", "-s", "lldbinit")):
+        if not shutil.which(debugger):
+            print("skip no %s here: its generated configuration is not checked" % debugger)
+            continue
+        for function, line in (("fixture_private::shift", "pub fn shift(amount"),
+                               ("fixture_ext::ext_echo", "pub fn ext_echo(value")):
+            show = [debugger, "-q", "-batch", "-ex", "break " + function, "-ex", "run",
+                    "-ex", "list"] if debugger == "gdb" else [
+                    debugger, "-b", "-o", "breakpoint set -n " + function.split("::")[-1],
+                    "-o", "run", "-o", "source list"]
+
+            def listing(*init):
+                proc = subprocess.run([*show[:1], *init, *show[1:], str(program)], cwd="/",
+                                      capture_output=True, text=True, timeout=120)
+                return proc.stdout + proc.stderr
+            with_file = listing(option, str(Path(row["debugger"]) / name))
+            check(line in with_file and line not in listing(),
+                  "%s started elsewhere lists %s only with the generated file"
+                  % (debugger, function), with_file)
+
+    # The forwarder: `cargo` on PATH.
+    shim = dict(os.environ, SKIFF_POOL_ROOT=str(pool),
+                PATH=str(TOOL.parent / "shim") + os.pathsep + os.environ["PATH"])
+
+    def cargo(cwd, *args):
+        return subprocess.run(["cargo", *args], cwd=cwd, env=shim, capture_output=True, text=True)
+    lines = (pool / "log.jsonl").read_text().splitlines()
+    proc = cargo(trees[0] / "src", "run")
+    last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
+    check(proc.returncode == 0 and proc.stdout.strip() == "43" and last["role"] == "reader"
+          and last["tree"] == Path(row["target"]).parent.name
+          and len((pool / "log.jsonl").read_text().splitlines()) == len(lines) + 1,
+          "through the forwarder, from a subdirectory, `cargo run` reads the pool "
+          "and uses the worktree's one private directory", [proc.stdout, proc.stderr, last])
+    proc = cargo(trees[0], "metadata", "--format-version=1", "--no-deps")
+    check(proc.returncode == 0 and '"packages"' in proc.stdout
+          and len((pool / "log.jsonl").read_text().splitlines()) == len(lines) + 1,
+          "and other subcommands go to the real Cargo untouched", proc.stderr)
+    proc = cargo(trees[0], "build", "--release")
+    last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
+    check(proc.returncode == 0 and last["role"] == "private" and "reason" in last,
+          "and a fallback is logged with its reason", [proc.stderr, last])
     print("all checks passed in " + str(root))
 
 

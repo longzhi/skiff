@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""A `cargo` to put first on PATH. It sends build, check, test, run and
+clippy through skiff_pool.py and passes every other invocation to the real
+Cargo unchanged.
+
+    SKIFF_POOL_ROOT   the pool root (default ~/.cache/skiff-pool)
+    SKIFF_POOL_OFF=1  pass everything to the real Cargo
+    SKIFF_REAL_CARGO  the real Cargo (default: the next `cargo` on PATH)
+
+The other SKIFF_POOL_* variables are read by skiff_pool.py. Build output goes
+to the worktree's private directory under the pool root, not to ./target.
+"""
+import os
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+PLAIN_ARGS = ("--manifest-path", "--target-dir")
+
+
+def real_cargo():
+    explicit = os.environ.get("SKIFF_REAL_CARGO")
+    if explicit:
+        return explicit
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory or ".") / "cargo"
+        if candidate.is_file() and os.access(candidate, os.X_OK) \
+                and candidate.resolve().parent != HERE:
+            return str(candidate)
+    sys.exit("skiff: no other cargo on PATH")
+
+
+def main():
+    cargo, args = real_cargo(), sys.argv[1:]
+    sys.path.insert(0, str(HERE.parent))
+    import skiff_pool
+    own = args[1:args.index("--")] if "--" in args else args[1:]
+    if (os.environ.get("SKIFF_POOL_OFF") == "1"
+            # Cargo started by a pooled build: its tests, programs and build
+            # scripts get the real one.
+            or os.environ.get("SKIFF_POOL_ACTIVE") == "1"
+            or not args or args[0] not in skiff_pool.POOLED
+            or any(arg.startswith(PLAIN_ARGS) for arg in own)):
+        os.execvp(cargo, [cargo, *args])
+    os.environ.update(CARGO=cargo, SKIFF_POOL_ACTIVE="1")
+    root = os.environ.get("SKIFF_POOL_ROOT") or str(Path.home() / ".cache" / "skiff-pool")
+    sys.argv = ["cargo", root, os.getcwd(), "--", *args]
+    skiff_pool.main()
+
+
+if __name__ == "__main__":
+    main()

@@ -761,8 +761,8 @@ reaches". Each step stops the work for a reassessment if it fails.
 
 The experiment for the first row passed on the host on 2026-12-08 for two
 lockfiles of project A where one adds packages and changes none, and on Linux
-for changed versions and a changed git revision. The pool per repository and
-the eviction of single units are in the tool since then; see
+for changed versions and a changed git revision. The four tool changes are in
+since then and pass on Linux; the host has not run them. See
 `docs/measurements.md`.
 
 Order: the experiment for the first row, then the tool changes it justifies

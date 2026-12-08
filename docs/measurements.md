@@ -960,6 +960,16 @@ which is sealed, so the writer failed and the tool fell back. Evicting
 everything up to a point in time, with one time per invocation, never keeps a
 unit without its dependencies. Not run on the host.
 
+### The forwarder and the debugger files (Linux)
+
+Same day, same machine. `shim/cargo` first on `PATH` and the files
+`debugger/gdbinit` and `debugger/lldbinit` that the tool writes per worktree.
+On the fixture, gdb 15 and LLDB 18 started in `/` list the source of a local
+function and of a git dependency with the file and not without it. On the
+generated project gdb lists a registry dependency's source the same way.
+Standard library sources were not checked: `rust-src` is not installed here.
+Not run on the host.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

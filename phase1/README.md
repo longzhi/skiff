@@ -5,8 +5,21 @@ come from a shared, read-only pool. Local packages are built in a directory
 private to the worktree.
 
 ```
-python3 phase1/skiff_pool.py POOL PROJECT [--max-bytes N] [--incremental-idle-days DAYS] [--refresh] [--debug-deps all|NAME,...] [--report FILE] -- test
+python3 phase1/skiff_pool.py POOL DIRECTORY_IN_PROJECT [--max-bytes N] [--incremental-idle-days DAYS] [--refresh] [--debug-deps all|NAME,...] [--report FILE] -- test
 ```
+
+`shim/cargo` is a `cargo` to put first on `PATH`. It sends `build`, `check`,
+`test`, `run` and `clippy` through the tool, with the pool root from
+`SKIFF_POOL_ROOT` (default `~/.cache/skiff-pool`), and passes everything else
+to the real Cargo unchanged. `SKIFF_POOL_OFF=1` turns it off.
+
+```
+export PATH=/path/to/skiff/phase1/shim:$PATH SKIFF_POOL_MAX_BYTES=...
+cargo test
+```
+
+Every invocation appends one line to `POOL/log.jsonl`: role, fallback reason,
+counts and wall time.
 
 It grew out of `prototype/external-pool/`, which stays as the measured baseline.
 
@@ -39,25 +52,33 @@ phase 1" in `docs/design.md`.
 ## Debugging
 
 Local packages keep the project's debug setting. Paths in debug info are
-relative, so start the debugger in the worktree root, or give it the root
-(`directory` in gdb, `settings set target.source-map "." ROOT` in LLDB). To step into a dependency,
-build with `--debug-deps NAME` first and give the debugger the registry source
-directory.
+trimmed, so a debugger started in the workspace root finds local sources by
+itself. Started anywhere else, or to see the source of a dependency, give it
+the file the tool writes on every run (the report names the directory as
+`debugger`, inside the worktree's private directory):
+
+```
+gdb -x POOL/private/ID/debugger/gdbinit PROGRAM
+lldb -s POOL/private/ID/debugger/lldbinit PROGRAM
+```
+
+To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 58 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 65 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
 Cargo), a second lockfile in the same pool, quota eviction of units, pools and private directories, no build paths in libraries, debug info
-for dependencies on request, and values read in gdb or LLDB (skipped where
-neither is installed).
+for dependencies on request, values read in gdb or LLDB, sources found through the generated debugger
+files, and the forwarder (debugger checks are skipped where the debugger is
+not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 58 of 58 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 54 of 54 at commit e294ffd; one pool per repository as the default and eviction by unit have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 65 of 65 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 54 of 54 at commit e294ffd; one pool per repository as the default, eviction by unit, the forwarder and the debugger files have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -81,6 +102,12 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - A worktree whose incremental cache was deleted rebuilds nothing until its
   next edit; that build is then slower once (10.6 s against 3.7 s on one
   project). Caches are deleted only for worktrees no invocation is using.
+- Build output is in the worktree's private directory, not in `./target`.
+  Anything that looks for `target/debug/...` in the worktree does not find it.
+- A Cargo started by the tests or the program of a pooled build is the real
+  one and builds as plain Cargo would.
+- The generated debugger files map the standard library only if its source
+  is installed (`rust-src`).
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until

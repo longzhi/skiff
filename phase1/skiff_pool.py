@@ -2,7 +2,7 @@
 """Run a Cargo command for one worktree against a shared, read-only pool of
 external dependencies.
 
-    skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--debug-deps all|NAME,...]
+    skiff_pool.py POOL DIRECTORY_IN_PROJECT [--max-bytes N] [--refresh] [--debug-deps all|NAME,...]
                   [--report FILE] -- test --no-run
 
 Scope of this version: the worktrees of one repository, whatever their
@@ -256,7 +256,40 @@ def inputs(cargo, project, debug_deps, root):
                  if packages[i] == name]
         dirs[name] = name + "-" + hashlib.sha256(
             json.dumps(ident).encode()).hexdigest()[:16]
-    return key, packages, flags, policy, dirs
+    return key, packages, flags, policy, dirs, compiler
+
+
+def debugger_files(tree, workspace, compiler):
+    """Write command files that let a debugger started anywhere find the
+    sources behind trimmed paths, and return their directory. Use them with
+    `lldb -s FILE` or `gdb -x FILE`. Started in the workspace root, a
+    debugger finds local sources without them.
+
+    Trimmed debug info names local files relative to the workspace root,
+    registry and git files relative to Cargo's directory of registry sources
+    or git checkouts, and the standard library under /rustc/COMMIT."""
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    sources = sorted(p for kind in ("registry/src", "git/checkouts")
+                     for p in (home / kind).glob("*") if p.is_dir())
+    commit = next((line.split(": ", 1)[1] for line in compiler.splitlines()
+                   if line.startswith("commit-hash: ")), None)
+    sysroot = subprocess.run([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"],
+                             capture_output=True, text=True).stdout.strip()
+    std = Path(sysroot) / "lib" / "rustlib" / "src" / "rust"
+    lldb = ['settings append target.source-map "." "%s"' % workspace]
+    lldb += ['settings append target.source-map "%s" "%s"' % (p.name, p) for p in sources]
+    gdb = ['directory "%s"' % workspace]
+    gdb += ['set substitute-path "%s" "%s"' % (p.name, p) for p in sources]
+    if commit and sysroot and std.is_dir():
+        lldb.append('settings append target.source-map "/rustc/%s" "%s"' % (commit, std))
+        gdb.append('set substitute-path "/rustc/%s" "%s"' % (commit, std))
+    out = tree / "debugger"
+    out.mkdir(exist_ok=True)
+    for name, lines in (("lldbinit", lldb), ("gdbinit", gdb)):
+        text = "\n".join(lines) + "\n"
+        if not (out / name).is_file() or (out / name).read_text() != text:
+            (out / name).write_text(text)
+    return out
 
 
 # ----------------------------------------------------------- running cargo
@@ -310,9 +343,11 @@ def point_view(view, dirs, units, create):
 
 def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages):
     """Run the command. Return a dict with what Cargo reported."""
-    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(view),
-               CARGO_TARGET_DIR=str(target))
+    # Arguments, not environment variables: a Cargo that the tests or the
+    # program start must not inherit these directories.
     cmd = [cargo, *flags, command[0], "--locked", "--message-format=json",
+           "--target-dir", str(target),
+           "--config", "build.build-dir=" + json.dumps(str(view)),
            *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
     seen = fresh = local = local_fresh = 0
@@ -326,7 +361,7 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
         parts = path.relative_to(pool).parts  # generation, "units", dir, hash, ...
         return "/".join(parts[2:4]) if len(parts) > 3 and parts[1] == "units" else None
     complete, finished, local_error, misplaced = set(), None, False, False
-    with subprocess.Popen(cmd, env=env, cwd=project, stdout=subprocess.PIPE,
+    with subprocess.Popen(cmd, cwd=project, stdout=subprocess.PIPE,
                           text=True, errors="replace") as proc:
         for line in proc.stdout:
             msg = None
@@ -511,8 +546,17 @@ def collect(pool):
     return removed
 
 
-def tree_dir(root, project):
-    return root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
+def tree_dir(root, workspace):
+    return root / "private" / hashlib.sha256(os.fsencode(workspace)).hexdigest()[:16]
+
+
+def workspace_root(cargo, project):
+    """The directory of the workspace the project directory is in, or None.
+    A worktree has one private directory, wherever in it Cargo is started."""
+    found = subprocess.run(
+        [cargo, "locate-project", "--workspace", "--message-format", "plain"],
+        cwd=project, capture_output=True, text=True)
+    return Path(found.stdout.strip()).parent if found.returncode == 0 else None
 
 
 def stamp(path):
@@ -672,16 +716,17 @@ def hold(directory, name, shared=False):
 
 # -------------------------------------------------------------------- main
 
-def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days):
+def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_deps,
+           idle_days):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs = inputs(cargo, project, debug_deps, root)
+    key, packages, flags, policy, dirs, compiler = inputs(cargo, project, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
     pool = pools / key_id
-    tree = tree_dir(root, project)
+    tree = tree_dir(root, workspace)
     view, target = tree / "views" / key_id, tree / "target"
     report = {"pool": key_id, "target": str(target)}
 
@@ -744,7 +789,8 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
         # The start of this invocation, as this file system stores times.
         os.utime(tree / "build.lock")
         started = stamp(tree / "build.lock")
-        (tree / "project").write_text(str(project))
+        (tree / "project").write_text(str(workspace))
+        report["debugger"] = str(debugger_files(tree, workspace, compiler))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
             if other.name != key_id and not (pools / other.name).exists():
@@ -786,13 +832,18 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
             report["evicted"] = enforce_quota(root, max_bytes, idle_days, started)
 
 
-def private(root, project, cargo, command):
-    tree = tree_dir(root, project)
-    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(tree / "fallback"),
-               CARGO_TARGET_DIR=str(tree / "target"))
+def private(root, project, workspace, cargo, command):
+    tree = tree_dir(root, workspace)
+    command = list(command or ["build"])
     with hold(tree, "build.lock"):
-        (tree / "project").write_text(str(project))
-        code = subprocess.call([cargo, *(command or ["build"])], env=env, cwd=project)
+        (tree / "project").write_text(str(workspace))
+        if any(arg.startswith(("--target-dir", "--manifest-path")) for arg in command):
+            code = subprocess.call([cargo, *command], cwd=project)  # as asked
+        else:
+            code = subprocess.call(
+                [cargo, command[0], "--target-dir", str(tree / "target"), "--config",
+                 "build.build-dir=" + json.dumps(str(tree / "fallback")), *command[1:]],
+                cwd=project)
     return {"role": "private", "code": code, "target": str(tree / "target")}
 
 
@@ -800,12 +851,26 @@ def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
         idle_days=None):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
+    started = time.time()
+    workspace = workspace_root(cargo, project)
+    if workspace is None:  # not a Cargo project: let Cargo say so
+        code = subprocess.call([cargo, *(command or ["build"])], cwd=project)
+        return {"role": "plain", "code": code}
     try:
-        return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps,
-                      idle_days)
+        report = pooled(root, project, workspace, cargo, command, refresh, max_bytes,
+                        debug_deps, idle_days)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
-        return dict(private(root, project, cargo, command), reason=str(reason))
+        report = dict(private(root, project, workspace, cargo, command),
+                      reason=str(reason))
+    # One line per invocation, for counting fallbacks over a period of use.
+    entry = {k: report[k] for k in ("role", "reason", "code", "external", "fresh",
+                                    "local", "local_fresh", "pool") if k in report}
+    entry.update(time=round(started), seconds=round(time.time() - started, 3),
+                 command=(command or ["build"])[0], tree=tree_dir(root, workspace).name)
+    with (root / "log.jsonl").open("a") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+    return report
 
 
 def main():
