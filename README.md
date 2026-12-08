@@ -63,10 +63,15 @@ One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
   records also appear in another repository's lockfile, yet one package version
   exists as 5.79 build units on average.
 
-Sharing is worth doing, mostly for the compile time it saves, and it is not
-enough for the disk goal on its own. The size of the disk reduction is therefore
-not set as a target yet. Details and caveats are in
-[docs/measurements.md](docs/measurements.md).
+- **Debug info is the largest disk lever measured.** Turning it off shrank the
+  build directory of one large project by 38.85%.
+- **Function-level sharing of dependencies is a small disk lever.** Half of the
+  extra build units come from different build profiles, and only 6% from
+  different feature sets.
+
+Sharing is worth doing, mostly for the compile time it saves. Phase 1 is
+accepted when it removes at least 12 GiB from this workload with debugging
+intact. Details and caveats are in [docs/measurements.md](docs/measurements.md).
 
 ## What is in this repository
 

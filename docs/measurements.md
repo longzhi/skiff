@@ -110,28 +110,86 @@ repository.
 
 ### What it does not show
 
-- **How much of the disk is debug info.** On macOS, debug info stays in object
-  files by default, so much of the 31.70 GiB of loose object files is probably
-  debug info. This is an inference, not a measurement. To measure it, build one
-  large project twice into separate directories and compare:
-
-  ```
-  CARGO_TARGET_DIR=/tmp/with-debug cargo test --no-run
-  CARGO_TARGET_DIR=/tmp/without-debug CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false cargo test --no-run
-  du -sh /tmp/with-debug /tmp/without-debug
-  ```
-
-- **Why packages have 5.79 build units each.** Section 5 of
-  `tools/skiff_scan.py` now attributes the extra units to another toolchain,
-  platform, profile, feature set, compiler flags, or upstream-only differences.
-  It has been tested on small synthetic projects and has not yet been run on a
-  real machine.
 - **Why 16 GiB of dependency artifacts have the same build-unit name and
   different bytes.** The estimate by name is 36.89 GiB and the content hash
   confirms 20.53 GiB. A possible cause is paths that differ per build directory,
   such as build-script output directories, embedded in an artifact and then
   propagated to its dependents through recorded crate hashes. This is not
   verified. It decides how phase 1 keys its store: by build-unit identity, or by content.
+
+## 2026-12-08: why packages have several build units
+
+The same 53 build directories, rescanned with section 5 of
+`tools/skiff_scan.py`, which reads Cargo's fingerprint files. Fingerprints were
+readable for 6,277 of the 9,051 dependency build units (69.35%). They cover
+1,555 packages at 4.04 units per package. Keeping one unit per package leaves
+4,722 extra units holding 14.28 GiB. Each extra unit is counted once, under the
+first cause in this order that applies.
+
+| Cause | Extra units | Share of units | Size |
+| --- | --- | --- | --- |
+| Another toolchain version | 921 | 19.5% | 2.96 GiB |
+| Another target platform or crate kind | 374 | 7.9% | 1.09 GiB |
+| Another build profile | 2,321 | 49.2% | 4.45 GiB |
+| Another feature set | 285 | 6.0% | 1.46 GiB |
+| Other compiler flags or configuration | 0 | 0.0% | 0 |
+| All of the above equal, upstream dependency fingerprints differ | 821 | 17.4% | 4.32 GiB |
+| Total | 4,722 | 100.0% | 14.28 GiB |
+
+### What it shows
+
+- **The build profile is the main cause**, half of the extra units. Machine code
+  cannot be shared across profiles. Type-check results can, which is a CPU
+  saving and not a disk saving.
+- **Different feature sets are a minor cause**, 6% of the extra units.
+- **Function-level sharing of dependencies is a small disk lever.** Its
+  candidates are the feature and upstream rows: 1,106 units and 5.78 GiB, 40% of
+  the extra bytes in the sample. That is the size of the candidate artifacts,
+  not a saving. How much of it can be saved depends on which functions the
+  different configurations really have in common, and that is not measured.
+- **The upstream-only row is the best sample for testing function-level reuse.**
+  Everything else about those units is equal.
+
+2,774 units had no readable fingerprint, so the sample shares cannot be applied
+to the full 5.79 units per package.
+
+## 2026-12-08: debug info in one large project
+
+One project of 303 packages at a fixed commit, on macOS ARM64 with cargo and
+rustc 1.98.0. `cargo test --locked --no-run` was run twice from an empty
+directory, once with the default debug settings and once with debug info turned
+off for the dev and test profiles. Both runs built the same 303 packages and the
+same 20 test executables.
+
+| Configuration | Build directory |
+| --- | --- |
+| Default debug settings | 3.550 GiB |
+| Debug info off for dev and test | 2.171 GiB |
+| Reduction | 1.379 GiB (38.85%) |
+
+The 20 test executables shrank from 174.72 MiB to 150.86 MiB, a reduction of
+only 23.86 MiB. Nearly all of the difference is in the other artifacts of the
+build directory. Counting only final programs or stand-alone symbol files would
+badly understate what debug settings cost on disk.
+
+```
+CARGO_TARGET_DIR=/tmp/with-debug cargo test --no-run
+CARGO_TARGET_DIR=/tmp/without-debug CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false cargo test --no-run
+du -sh /tmp/with-debug /tmp/without-debug
+```
+
+This is one project. It cannot be applied to the whole machine as it stands.
+
+## The levers, ranked by what has been measured
+
+| Lever | Measured | Scope of the measurement |
+| --- | --- | --- |
+| Debug info not kept on disk | 38.85% of a build directory | One project |
+| One copy per dependency build unit | 19% of all build output | One machine |
+| Function-level sharing of dependencies | Candidates of 5.78 GiB in a sample of 14.28 GiB; the saving itself is unknown | 69% of one machine's dependency units |
+
+The benefits can fall on the same artifacts, so they do not add up. The combined
+effect has to be measured with everything enabled.
 
 ## 2026-12-08: can worktrees share local code on the official toolchain?
 

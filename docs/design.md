@@ -18,7 +18,7 @@ the project and its dependencies.
 | Many | Develop and build many projects on one machine at the same time | Adding a project or a worktree costs only the code that is unique to it |
 | Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s from save to the first output of the new value (p50) |
 | Good | Simple architecture, correct results, usable without configuration | Accepts and rejects the same programs as rustc, with the same test results; existing projects need no changes |
-| Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory. The size of the disk reduction is not set yet; it waits for the measurements listed in [measurements.md](measurements.md). |
+| Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory. Phase 1 acceptance: on the measured workload of 53 build directories, at least 12 GiB less disk with debugging intact. A target for the later phases is not set yet. |
 
 ### Problems today
 
@@ -308,6 +308,18 @@ Executables carry no full debug info. The engine generates it when a debugger as
   store, and only the part that was requested.
 - Most builds are never debugged. Those builds pay neither time nor disk for debug info.
 
+### A phase 1 variant
+
+Debug info is the largest disk lever measured so far: turning it off shrank the
+build directory of one large project by 38.85%. Generating symbols on demand
+needs Skiff's own back end and belongs to phase 3. A cruder form may be possible
+in phase 1 on the official toolchain: build dependencies without debug info by
+default, and rebuild the packages involved with debug info when the user starts
+debugging. The cost is a rebuild before the first debugging session. This has
+not been verified, and the phase 1 acceptance figure does not depend on it.
+
+### Old builds
+
 After a new image is published, the symbols of the old image remain available by
 its build ID until they are evicted, so crash reports from an older build can
 still be symbolised. The corresponding mechanism on macOS is not yet confirmed
@@ -566,7 +578,9 @@ Every performance figure in this document is a design target. None has been meas
 | First build | At least one full semantic check of every referenced crate, once per machine and configuration. C dependencies must be compiled the first time. |
 | Type checking | A single function is not checked faster than by rustc, since the solver is the same. The gain is checking fewer functions. |
 | Release builds | Optimisation is still done by LLVM. The gain on a first build is limited. |
-| Disk saved by sharing alone | On the one machine measured, one copy per dependency build unit would save 19% of the build output, and one copy per package, an upper bound, 32%. More than half of the output derives from the workspaces' own code and is not touched by sharing. Any larger reduction depends on the other mechanisms: debug info on demand, evictable executables, and the store replacing incremental caches and loose object files. None of those is measured. |
+| Disk saved by sharing alone | On the one machine measured, one copy per dependency build unit would save 19% of the build output, and one copy per package, an upper bound, 32%. More than half of the output derives from the workspaces' own code and is not touched by sharing. |
+| Disk saved by leaving out debug info | 38.85% of the build directory of the one project measured. The largest lever measured so far. |
+| Disk saved by function-level sharing of dependencies | Small. The candidate artifacts were 5.78 GiB in the sample measured, and the saving is some unknown part of that. |
 | CPU saved by sharing | On the same machine, 58.6% of the dependency artifacts on disk were extra copies of an existing build unit. Sharing with single flight avoids those compilations. |
 
 ### Risks
@@ -583,14 +597,14 @@ Every performance figure in this document is a design target. None has been meas
 
 ### Open questions
 
-- How much does function granularity add to sharing? On the one machine
-  measured, a package version existed as 5.79 build units on average, and
-  keeping one copy per package instead of one per build unit would save a
-  further 23.57 GiB, 12% of the output. That is an upper bound. The part caused
-  by other toolchains and profiles cannot be recovered. Section 5 of
-  `tools/skiff_scan.py` splits the gap by cause.
-- How much of the disk is debug info? This decides what "debug info on demand"
-  is worth and has not been measured.
+- What is function granularity worth? For dependency disk space the answer so
+  far is "little": in the sample measured, the candidates for function-level
+  sharing were 5.78 GiB, and that is the size of the candidate artifacts, not a
+  saving. The case for function granularity therefore rests on incremental speed
+  and on the workspace's own code, and neither has been measured.
+- Can debug info be left out of dependencies by default on the official
+  toolchain, and rebuilt on demand? See "A phase 1 variant" under debug info.
+  Not verified.
 - Should the phase 1 store be keyed by build-unit identity or by content? On the
   machine measured, 16 GiB of dependency artifacts had the same build-unit name
   and different bytes. The cause is not yet verified.
@@ -612,7 +626,7 @@ flowchart TB
     p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
     g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
     p1["Phase 1: store and scheduler<br/>content-addressed store, quota, global scheduling;<br/>on top of the official toolchain, sharing build units"]
-    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once"}
+    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact"}
     p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
     g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
     p3["Phase 3: development back end<br/>single-pass back end, shared object files, image patching,<br/>symbol service, affected-tests-only"]
@@ -668,12 +682,13 @@ Measure with one worktree and with four concurrent worktrees, and report p50 and
    function granularity.
 3. Compare each project with its own clean rustc build.
 
-The first milestone publishes four numbers.
+The first milestone publishes five numbers.
 
 | Number | Meaning |
 | --- | --- |
-| Actual compilations of a common dependency | The target is one per configuration |
+| Actual compilations of a common dependency | The target is one per configuration. On the machine measured, 58.6% of dependency artifacts were repeats, so this is where phase 1 should show most. |
 | Physical disk added by the second project | Should be only what is unique to it |
+| Disk saved on the measured workload of 53 build directories | At least 12 GiB with debugging intact, about half of the 24.69 GiB held by byte-identical copies. Measured with everything enabled, because the levers overlap. |
 | Foreground wait with four concurrent worktrees | Shows whether scheduling protects the foreground |
 | Share of requests that fell back to the official toolchain | Shows the supported scope |
 
