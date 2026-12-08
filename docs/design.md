@@ -1,9 +1,10 @@
 # Skiff design
 
-**Status: design stage.** Nothing described here is implemented yet. Every
-performance figure in this document is a design target. What has actually been
-measured so far, all of it about today's toolchain, is in
-[measurements.md](measurements.md).
+**Status: phase 1 in progress.** The phase 1 tool exists in `phase1/` and is
+being measured; the later phases are design only, and every performance figure
+for them is a target. What has been measured is in
+[measurements.md](measurements.md). Terms are defined in
+[GLOSSARY.md](../GLOSSARY.md), decisions and their reasons in [adr/](adr/).
 
 Skiff is a design for a Rust build engine. One engine replaces the three front
 ends that run side by side during development, and every project on the machine
@@ -145,7 +146,9 @@ is a later assumption.
 
 ### Phase 1
 
-1. External dependencies live in one read-only pool per machine. Each tree has a
+1. External dependencies live in a read-only pool, one per repository and
+   toolchain, shared by all worktrees of that repository whatever their
+   lockfiles. Each tree has a
    private build directory for its local packages and incremental state. In the
    prototype measured, four worktrees built concurrently in 7.1 s without an
    outer lock, each printed its own value, and every dependency unit was a hit.
@@ -671,8 +674,8 @@ The roadmap has five phases. Progress is decided by gates, not dates.
 flowchart TB
     p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
     g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
-    p1["Phase 1: sharing on the official toolchain<br/>one read-only pool of external dependencies, private build directories;<br/>quota and eviction, path remapping, debug info policy"]
-    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact;<br/>four worktrees with different edits each run their own value"}
+    p1["Phase 1: sharing on the official toolchain<br/>a read-only pool of external units per repository, private build directories;<br/>quota and eviction, path remapping, debug info policy"]
+    g1{"Gate: two worktrees of one repository with different lockfiles build concurrently,<br/>a common dependency unit is compiled once and stored once;<br/>at least 12 GiB less disk, measured by rebuilding, debugging intact;<br/>four worktrees with different edits each run their own value;<br/>one week of daily use on a real repository"}
     p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
     g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
     p3["Phase 3: development back end<br/>single-pass back end, shared object files, image patching,<br/>symbol service, affected-tests-only"]
@@ -743,41 +746,41 @@ Fix the machine and the toolchain. Change the return value of a leaf function.
 Start timing at the save and stop when the process first prints the new value.
 Measure with one worktree and with four concurrent worktrees, and report p50 and p95.
 
+### The phase 1 gate
+
+Decided on 2026-12-08, after the measurement "how far a pool per lockfile
+reaches". Each step stops the work for a reassessment if it fails.
+
+| Condition | How it is judged |
+| --- | --- |
+| Units are shared across lockfiles inside one repository | Two worktrees of one repository with different lockfiles build concurrently; a dependency unit they have in common is compiled once and stored once; program output and test results equal each tree's own plain Cargo build; no E0460 or other error caused by reuse |
+| At least 12 GiB less disk | Measured, not estimated: the 32 build directories of the seven repositories that have two or more are rebuilt in `/tmp` through the tool, `build` and `test --no-run` in the dev profile, against plain Cargo with one target directory each on the same toolchain. If it fails, the method is not changed |
+| Four worktrees with different edits each get their own result | Passed on the host and on Linux |
+| Debugging intact | Local code debugs as with plain Cargo. From the worktree root nothing is configured; elsewhere the debugger takes a configuration file the tool generates. Stepping into a dependency needs `--debug-deps` first |
+| A week of daily use | Agents build one real repository through the tool for a week, behind a `cargo` forwarder on `PATH`. No wrong result, checked once against plain Cargo during the week; no manual disk cleanup under the quota; the share of fallbacks is reported |
+
+Order: the experiment for the first row, then the tool changes it justifies
+(pool per repository, eviction of single units, the `cargo` forwarder, generated
+debugger configuration), then a full acceptance run on the host, then the 12 GiB
+measurement and the week of use side by side.
+
+For the trial the stable toolchain is used with `RUSTC_BOOTSTRAP=1`, which also
+reaches rustc and build scripts and can change what a few packages compile.
+Whether to move to a nightly instead is open. The tool stays in Python until
+the gate is passed.
+
 ### After phase 1: sharing across repositories
 
-Phase 1 shares external dependencies between worktrees that have the same
-`Cargo.lock`. That covers the largest measured case (72% of identical
-dependency bytes sit in worktrees of one repository) and is the case of several
-agents working in parallel. Sharing between different repositories is a
-committed follow-up, not dropped. It starts once the same-lockfile pool is
-stable, and needs two changes: the compatibility key moves from the whole
-lockfile to the single build unit, and units are published one at a time
-instead of as a whole generation. The phase 1 pool already extends a generation
-with hard links to the units it has, which is the mechanism this builds on. The
-open risk is the one measured earlier: units with the same name whose metadata
-differs (error E0460), so every reused unit has to be checked by identity, not
-by name.
+Sharing between different repositories comes after phase 1. Measured on the 53
+build directories, it is estimated to add 0.709 GiB to what sharing inside
+repositories gives, and one pool for the whole machine would make unrelated
+repositories wait for one another's writer. See
+[adr/0001](adr/0001-one-pool-per-repository-shared-by-unit.md).
 
-### Phase 1 acceptance experiment
-
-1. Two independent repositories build a common dependency in the same
-   configuration, concurrently, for the first time. Verify that it is compiled
-   once and stored once.
-2. Enable a feature that affects function A in only one of the projects. Verify
-   that the type check of function B still hits. If the code-generation inputs of
-   B are also the same, its machine code should hit too. This step waits for
-   function granularity.
-3. Compare each project with its own clean rustc build.
-
-The first milestone publishes five numbers.
-
-| Number | Meaning |
-| --- | --- |
-| Actual compilations of a common dependency | The target is one per configuration. On the machine measured, 58.6% of dependency artifacts were repeats, so this is where phase 1 should show most. |
-| Physical disk added by the second project | Should be only what is unique to it |
-| Disk saved on the measured workload of 53 build directories | At least 12 GiB with debugging intact, about half of the 24.69 GiB held by byte-identical copies. Measured with everything enabled, because the levers overlap. |
-| Foreground wait with four concurrent worktrees | Shows whether scheduling protects the foreground |
-| Share of requests that fell back to the official toolchain | Shows the supported scope |
+Numbers the first milestone publishes: compilations of a common dependency
+unit (target: one), disk added by a second worktree, disk saved by the
+rebuild above, foreground wait with four concurrent worktrees, and the share of
+builds that fell back to plain Cargo.
 
 ## First review
 

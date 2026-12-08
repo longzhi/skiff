@@ -165,8 +165,9 @@ def trim_flags(cargo, cargo_version, root):
     return found
 
 
-def inputs(cargo, project, debug_deps, root):
-    """Return (key, external package ids -> names, extra cargo flags, policy).
+def inputs(cargo, project, debug_deps, root, unit_sharing=False):
+    """Return (key, external package ids -> names, extra cargo flags, policy,
+    package names -> their directory in the pool).
 
     The policy is a list of --config arguments, the same for every worktree:
     paths are trimmed so that no artifact embeds a worktree or build
@@ -224,28 +225,92 @@ def inputs(cargo, project, debug_deps, root):
             "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")},
     }
-    return key, packages, flags, policy
+    dirs = {name: name for name in packages.values()}
+    if unit_sharing:
+        # Experimental: one pool for all worktrees of a repository, whatever
+        # their lockfiles. Cargo names a unit's directory after the package
+        # name and a hash, and that hash does not tell two revisions of a git
+        # dependency apart. So each package gets a pool directory named after
+        # everything that determines its source: its own id and exact source
+        # (which carries the git revision or registry) and those of all
+        # packages it depends on. Within such a directory the choice of
+        # unit is left to Cargo's unit hash and fingerprints.
+        edges = {node["id"]: node["dependencies"] for node in meta["resolve"]["nodes"]}
+
+        def closure(start):
+            seen, todo = set(), [start]
+            while todo:
+                for dep in edges.get(todo.pop(), ()):
+                    if dep not in seen:
+                        seen.add(dep)
+                        todo.append(dep)
+            return sorted([dep, sources.get(dep)] for dep in seen)
+
+        sources = {p["id"]: p["source"] for p in meta["packages"]}
+
+        for name in dirs:
+            ident = [[i, sources[i], closure(i)] for i in sorted(packages)
+                     if packages[i] == name]
+            dirs[name] = name + "-" + hashlib.sha256(
+                json.dumps(ident).encode()).hexdigest()[:16]
+        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
+                                capture_output=True, text=True).stdout.strip()
+        repository = (project / common).resolve() if common else Path(meta["workspace_root"])
+        key.update(format="4-unit-sharing", lock=None, packages=None,
+                   repository=str(repository))
+    return key, packages, flags, policy, dirs
 
 
 # ----------------------------------------------------------- running cargo
 
-def point_view(view, names, units, create):
+def repair_views(root, key_id, pool):
+    """Point every dangling link in any worktree's view of this pool at the
+    current generation. Dependency information inside the pool names files
+    through the view of whichever worktree compiled the unit, so a view must
+    keep resolving for as long as the pool exists, even when its worktree is
+    idle, evicted or deleted.
+
+    A link that names a generation directly belongs to a writer. It is stale
+    if nobody holds that generation's lease any more: the writer has
+    published and moved on, or died."""
+    free = {}
+    for link in root.glob("private/*/views/%s/debug/build/*" % key_id):
+        if not link.is_symlink():
+            continue
+        dest = Path(os.readlink(link))
+        gen = dest.parent.parent.name
+        if gen == "current":
+            continue
+        if gen not in free:
+            with flock(pool / "leases" / gen, blocking=False) as idle:
+                free[gen] = idle
+            if free[gen] and not (pool / gen).exists():
+                (pool / "leases" / gen).unlink(missing_ok=True)
+        if free[gen]:
+            relink(link, pool / "current" / "units" / dest.name)
+
+
+def relink(link, dest):
+    tmp = link.with_name(".link-" + uuid.uuid4().hex)
+    tmp.symlink_to(dest, target_is_directory=True)
+    os.replace(tmp, link)
+
+
+def point_view(view, dirs, units, create):
     layout = view / "debug" / "build"
     layout.mkdir(parents=True, exist_ok=True)
-    for name in names:
-        dest = units / name
+    for name, directory in dirs.items():
+        dest = units / directory
         if create:
             dest.mkdir(exist_ok=True)
         link = layout / name
         if link.exists() and not link.is_symlink():
             raise Unsupported("unexpected directory in private build view")
         if not link.is_symlink() or os.readlink(link) != str(dest):
-            tmp = layout / (".link-" + uuid.uuid4().hex)
-            tmp.symlink_to(dest, target_is_directory=True)
-            os.replace(tmp, link)
+            relink(link, dest)
 
 
-def run_cargo(cargo, flags, policy, command, project, view, target, units, packages):
+def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages):
     """Run the command. Return a dict with what Cargo reported."""
     env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(view),
                CARGO_TARGET_DIR=str(target))
@@ -253,6 +318,15 @@ def run_cargo(cargo, flags, policy, command, project, view, target, units, packa
            *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
     seen = fresh = local = local_fresh = 0
+
+    def unit_of(path):
+        """Return "directory/hash" if the path is inside a generation of the
+        pool, whichever generation `current` named when Cargo resolved it."""
+        path = Path(path).resolve()
+        if pool not in path.parents:
+            return None
+        parts = path.relative_to(pool).parts  # generation, "units", dir, hash, ...
+        return "/".join(parts[2:4]) if len(parts) > 3 and parts[1] == "units" else None
     complete, finished, local_error, misplaced = set(), None, False, False
     with subprocess.Popen(cmd, env=env, cwd=project, stdout=subprocess.PIPE,
                           text=True, errors="replace") as proc:
@@ -276,17 +350,16 @@ def run_cargo(cargo, flags, policy, command, project, view, target, units, packa
             elif reason == "build-finished":
                 finished = msg["success"]
             elif reason == "build-script-executed":
-                out = Path(msg["out_dir"]).resolve()
-                if shared and units in out.parents:
-                    complete.add(str(out.parent.relative_to(units)))
+                unit = unit_of(msg["out_dir"])
+                if shared and unit:
+                    complete.add(unit)
             elif reason == "compiler-artifact":
                 for filename in msg["filenames"]:
-                    path = Path(filename).resolve()
-                    in_pool = units in path.parents
-                    if shared != in_pool:
+                    unit = unit_of(filename)
+                    if shared != bool(unit):
                         misplaced = True
                     elif shared:
-                        complete.add("/".join(path.relative_to(units).parts[:2]))
+                        complete.add(unit)
                 if shared:
                     seen += 1
                     fresh += int(msg["fresh"])
@@ -434,8 +507,43 @@ def enforce_quota(root, max_bytes, idle_days=None):
     def evict(victim, lock):
         with flock(victim / lock, blocking=False) as idle:
             if idle:
-                remove_tree(victim)
+                (strip if lock == "build.lock" else remove_tree)(victim)
                 evicted.append(victim.parent.name + "/" + victim.name)
+
+    def discard(path):
+        if path.is_dir() and not path.is_symlink():
+            remove_tree(path)
+        else:
+            path.unlink(missing_ok=True)
+
+    def strip(tree):
+        """Empty a private directory but keep the links of its views: units
+        this worktree compiled are found through them (see repair_views)."""
+        for child in tree.iterdir():
+            if child.name != "views":
+                discard(child)
+        for view in tree.glob("views/*"):
+            for keep, children in (("debug", view.iterdir()),
+                                   ("build", (view / "debug").glob("*"))):
+                for child in children:
+                    if child.name != keep:
+                        discard(child)
+            for child in (view / "debug" / "build").glob("*"):
+                if not child.is_symlink():
+                    discard(child)
+
+    def sweep():
+        """Drop views of pools that are gone, then private directories that
+        have neither a worktree nor a view left."""
+        for tree in entries("private"):
+            with flock(tree / "build.lock", blocking=False) as idle:
+                if not idle:
+                    continue
+                for view in tree.glob("views/*"):
+                    if not (root / "pools" / view.name).exists():
+                        remove_tree(view)
+                if not (tree / "project").exists() and not any(tree.glob("views/*")):
+                    remove_tree(tree)
 
     def entries(kind):
         parent = root / kind
@@ -449,26 +557,27 @@ def enforce_quota(root, max_bytes, idle_days=None):
             continue  # being set up by another invocation
         if gone:
             evict(tree, "build.lock")
-    trees = sorted(entries("private"), key=lambda p: stamp(p / "project"))
+    trees = sorted((p for p in entries("private") if (p / "project").exists()),
+                   key=lambda p: stamp(p / "project"))
     if idle_days is not None:
         for tree in trees:
             if time.time() - stamp(tree / "project") > idle_days * 86400:
                 drop_incremental(tree)
-    if not max_bytes:
-        return evicted
-    for tree in trees:
-        if tree_bytes(root) <= max_bytes:
-            return evicted
-        drop_incremental(tree)
-    candidates = ([(stamp(p / "last-used"), p, "use.lock") for p in entries("pools")]
-                  + [(stamp(p / "project"), p, "build.lock") for p in entries("private")])
-    for _, victim, lock in sorted(candidates):
-        if tree_bytes(root) <= max_bytes:
-            break
-        if victim.is_dir():
-            evict(victim, lock)
-    if tree_bytes(root) > max_bytes:
-        log("over quota; everything that remains is in use")
+    if max_bytes:
+        for tree in trees:
+            if tree_bytes(root) <= max_bytes:
+                break
+            drop_incremental(tree)
+        candidates = ([(stamp(p / "last-used"), p, "use.lock") for p in entries("pools")]
+                      + [(stamp(p / "project"), p, "build.lock") for p in trees])
+        for _, victim, lock in sorted(candidates):
+            if tree_bytes(root) <= max_bytes:
+                break
+            if victim.is_dir():
+                evict(victim, lock)
+        if tree_bytes(root) > max_bytes:
+            log("over quota; everything that remains is in use")
+    sweep()
     return evicted
 
 
@@ -491,24 +600,25 @@ def hold(directory, name, shared=False):
 
 # -------------------------------------------------------------------- main
 
-def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days):
+def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days,
+           unit_sharing):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy = inputs(cargo, project, debug_deps, root)
+    key, packages, flags, policy, dirs = inputs(cargo, project, debug_deps, root,
+                                                unit_sharing)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
     pool = pools / key_id
     tree = tree_dir(root, project)
     view, target = tree / "views" / key_id, tree / "target"
-    names = set(packages.values())
     report = {"pool": key_id, "target": str(target)}
 
     def attempt(units, writer):
-        point_view(view, names, units, writer)
+        point_view(view, dirs, units, writer)
         return run_cargo(cargo, flags, policy, command, project, view, target,
-                         units, packages)
+                         pool, packages)
 
     def finish(result, role, gen):
         report.update(role=role, generation=gen.name, code=result["code"],
@@ -527,7 +637,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                     if old:
                         seed(units, old, old_manifest)
                     elif other:
-                        seed(units, other, other_manifest, names)
+                        seed(units, other, other_manifest, set(dirs.values()))
                         report["seeded_from"] = other.parent.name
                     result = attempt(units, True)
                     if result["misplaced"]:
@@ -544,10 +654,13 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                 tmp.symlink_to(gen.name, target_is_directory=True)
                 checkpoint("before-switch")
                 os.replace(tmp, pool / "current")
+                point_view(view, dirs, latest, False)
             except BaseException:
                 remove_tree(gen)
                 raise
         return result, gen
+
+    latest = pool / "current" / "units"  # readers link through `current`
 
     def current_name():
         link = pool / "current"
@@ -556,6 +669,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
     with hold(pool, "use.lock", shared=True), hold(tree, "build.lock"):
         (pool / "last-used").write_text(str(time.time()))
         (tree / "project").write_text(str(project))
+        repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
             if other.name != key_id and not (pools / other.name).exists():
                 shutil.rmtree(other, ignore_errors=True)
@@ -565,7 +679,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
                 gen, lease = (None, None) if refresh else pin(pool)
                 if gen is not None:
                     try:
-                        result = attempt(gen / "units", False)
+                        result = attempt(latest, False)
                     finally:
                         lease.__exit__(None, None, None)
                     if result["misplaced"]:
@@ -590,6 +704,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_d
             with flock(pool / "writer.lock", blocking=False) as free:
                 if free:
                     collect(pool)
+            repair_views(root, key_id, pool)
             report["evicted"] = enforce_quota(root, max_bytes, idle_days)
 
 
@@ -604,12 +719,12 @@ def private(root, project, cargo, command):
 
 
 def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
-        idle_days=None):
+        idle_days=None, unit_sharing=False):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
     try:
         return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps,
-                      idle_days)
+                      idle_days, unit_sharing)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
         return dict(private(root, project, cargo, command), reason=str(reason))
@@ -631,6 +746,9 @@ def main():
                         default=float(idle) if idle else None,
                         help="delete the incremental caches of worktrees "
                              "not built for this long")
+    parser.add_argument("--experimental-unit-sharing", action="store_true",
+                        default=os.environ.get("SKIFF_POOL_UNIT_SHARING") == "1",
+                        help="one pool per repository instead of one per lockfile")
     parser.add_argument("--debug-deps", metavar="all|NAME,...",
                         default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
                         help="build these external packages with debug info")
@@ -639,7 +757,8 @@ def main():
     cut = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
     report = run(args.pool, args.project, command, args.refresh, args.max_bytes,
-                 args.debug_deps, args.incremental_idle_days)
+                 args.debug_deps, args.incremental_idle_days,
+                 args.experimental_unit_sharing)
     if args.report:
         args.report.write_text(json.dumps(report, sort_keys=True))
     log(" ".join(k + "=" + str(report[k]) for k in

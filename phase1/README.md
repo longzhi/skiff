@@ -35,6 +35,13 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 | Artifacts embed the writer's build path | Every pooled build uses Cargo's `trim-paths = "all"` |
 | Dependencies carry full debug info | External packages are built without it; `--debug-deps` builds named packages, or all, with full debug info, in a sub-pool of its own seeded from the one without |
 
+## Experimental: one pool per repository
+
+`--experimental-unit-sharing` keys the pool by repository instead of lockfile,
+so worktrees with different lockfiles share the units they have in common. It
+is the experiment the phase 1 gate starts with; see "The phase 1 gate" in
+`docs/design.md`.
+
 ## Debugging
 
 Local packages keep the project's debug setting. Paths in debug info are
@@ -45,7 +52,7 @@ directory.
 
 ## Checked
 
-`acceptance.py` runs 49 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 54 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -55,8 +62,8 @@ neither is installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 49 of 49 |
-| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the 7 newer checks have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 54 of 54 |
+| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the newer checks, and a fix to how build directories link into the pool, have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other

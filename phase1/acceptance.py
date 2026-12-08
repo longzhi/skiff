@@ -41,10 +41,17 @@ def write(root, name, text):
 def external(root, name, value):
     dep = root / name
     write(dep, "Cargo.toml", PACKAGE % name)
-    write(dep, "src/lib.rs", "pub fn base() -> u32 { %s_echo(%d) }\n"
+    # Like many real packages, the library includes a file its build script
+    # generates, so its dependency information names a path in the build
+    # directory of whichever worktree compiled it.
+    write(dep, "src/lib.rs", 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));\n'
+          "pub fn base() -> u32 { %s_echo(GENERATED) }\n"
           "#[inline(never)] pub fn %s_echo(value: u32) -> u32 { value }\n"
-          % (name[-3:], value, name[-3:]))
-    write(dep, "build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n')
+          % (name[-3:], name[-3:]))
+    write(dep, "build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs");\n'
+          ' let out = std::env::var("OUT_DIR").unwrap();\n'
+          ' std::fs::write(out + "/generated.rs", "pub const GENERATED: u32 = %d;").unwrap(); }\n'
+          % value)
     git(dep, "init", "-q")
     commit(dep)
     return dep.as_uri()
@@ -262,8 +269,15 @@ def main():
     gone = Path(row["target"]).parent
     git(root / "source", "worktree", "remove", "--force", str(trees[3]))
     row = pool_run(pool, trees[0], "run")
-    check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name] and not gone.exists(),
-          "the private directory of a deleted worktree is removed without a quota", row)
+    kept = [p for p in gone.rglob("*") if p.is_symlink()]
+    check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name]
+          and not (gone / "target").exists() and kept and all(p.exists() for p in kept)
+          and not [p for p in gone.rglob("*") if p.is_file() and p.name != "build.lock"
+                   and not p.is_symlink() and gone / "views" not in p.parents],
+          "the private directory of a deleted worktree is emptied without a quota, "
+          "keeping only the links into the pool", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["evicted"] == [], "and it is not reported again", row)
 
     def caches(row):
         return list(Path(row["target"]).parent.glob("views/*/*/incremental"))
@@ -290,6 +304,31 @@ def main():
     row = pool_run(pool, trees[0], "run", extra=["--incremental-idle-days", "0.0000001"])
     check(row["evicted"] == [entry] and not caches(idle) and caches(row),
           "an age limit takes the incremental cache of an idle worktree too", row)
+
+    # Experimental: worktrees with different lockfiles in one pool.
+    flag = ["--experimental-unit-sharing"]
+    git(trees[2], "checkout", "-q", "src/main.rs")
+    offset(trees[2], 2)
+    offset(trees[0], 3)
+    write(root / "fixture-dev", "src/extra.rs", "// a later commit\n")
+    commit(root / "fixture-dev")
+    subprocess.run([CARGO, "update", "-p", "fixture-dev"], cwd=trees[2], check=True,
+                   capture_output=True)
+    check((trees[0] / "Cargo.lock").read_text() != (trees[2] / "Cargo.lock").read_text(),
+          "two worktrees now have different lockfiles")
+    first = pool_run(pool, trees[0], "test", extra=flag)
+    second = pool_run(pool, trees[2], "test", extra=flag)
+    check(first["exit"] == second["exit"] == 0 and first.get("pool") == second.get("pool")
+          and "test dev ... ok" in second["stdout"],
+          "with unit sharing they use one pool and both pass their tests", [first, second])
+    check(second["role"] == "writer" and 0 < second["fresh"] < second["external"],
+          "the second reuses the units it has in common with the first and adds the rest", second)
+    # The second tree goes first: the units it shares were compiled through
+    # the first tree's build directory, whose links are stale by now.
+    rows = [pool_run(pool, tree, "run", extra=flag) for tree in (trees[2], trees[0])]
+    check([r["stdout"].strip() for r in rows] == ["42", "43"]
+          and all(r["role"] == "reader" and r["pool"] == first["pool"] for r in rows),
+          "afterwards both read the same generation and print their own value", rows)
     print("all checks passed in " + str(root))
 
 
