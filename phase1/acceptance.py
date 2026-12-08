@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Acceptance run for skiff_pool.py on a generated fixture.
+
+Run as an ordinary user (not root), with a Cargo that has the per-unit build
+layout: a nightly, or a stable Cargo with RUSTC_BOOTSTRAP=1 for testing only.
+Everything is created under a new directory in $TMPDIR or /tmp.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+TOOL = Path(__file__).resolve().with_name("skiff_pool.py")
+CARGO = os.environ.get("CARGO", "cargo")
+PACKAGE = '[package]\nname="%s"\nversion="0.1.0"\nedition="2021"\n'
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root), *args], check=True)
+
+
+def commit(root):
+    git(root, "add", ".")
+    git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+
+def write(root, name, text):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def external(root, name, value):
+    dep = root / name
+    write(dep, "Cargo.toml", PACKAGE % name)
+    write(dep, "src/lib.rs", "pub fn base() -> u32 { %d }\n" % value)
+    write(dep, "build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n')
+    git(dep, "init", "-q")
+    commit(dep)
+    return dep.as_uri()
+
+
+def fixture(root):
+    ext, dev = external(root, "fixture-ext", 40), external(root, "fixture-dev", 7)
+    src = root / "source"
+    write(src, "Cargo.toml", PACKAGE % "fixture-app"
+          + '[dependencies]\nfixture-private={path="private"}\nfixture-ext={git="%s"}\n' % ext
+          + '[dev-dependencies]\nfixture-dev={git="%s"}\n' % dev)
+    write(src, "private/Cargo.toml", PACKAGE % "fixture-private")
+    write(src, "private/src/lib.rs", "pub fn offset() -> u32 { 0 }\n")
+    write(src, "src/main.rs",
+          'fn main() { println!("{}", fixture_ext::base() + fixture_private::offset()); }\n'
+          "#[test] fn dev() { assert_eq!(fixture_dev::base(), 7); }\n")
+    subprocess.run([CARGO, "generate-lockfile"], cwd=src, check=True)
+    git(src, "init", "-q")
+    commit(src)
+    trees = [root / ("tree-%d" % i) for i in range(4)]
+    for tree in trees:
+        git(src, "worktree", "add", "-q", "--detach", str(tree), "HEAD")
+    return trees
+
+
+def offset(tree, value):
+    write(tree, "private/src/lib.rs", "pub fn offset() -> u32 { %s }\n" % value)
+
+
+def pool_run(pool, tree, *command, extra=(), hook=None):
+    report = tree.parent / (tree.name + ".report.json")
+    report.unlink(missing_ok=True)
+    args = [str(pool), str(tree), "--report", str(report), *extra, "--", *command]
+    if hook:
+        code = ("import os, sys, skiff_pool as s; sys.argv[1:] = %r; "
+                "s.checkpoint = lambda n: n == %r and os._exit(9); s.main()" % (args, hook))
+        cmd = [sys.executable, "-c", code]
+    else:
+        cmd = [sys.executable, str(TOOL), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          env=dict(os.environ, PYTHONPATH=str(TOOL.parent)))
+    row = json.loads(report.read_text()) if report.exists() else {}
+    row.update(exit=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+    return row
+
+
+def check(condition, text, rows=None):
+    print(("ok   " if condition else "FAIL ") + text)
+    if not condition:
+        for row in rows if isinstance(rows, list) else [rows]:
+            print(json.dumps(row, indent=1)[:3000])
+        sys.exit(1)
+
+
+def generations(pool):
+    return sorted(p.name for p in (pool / "pools").glob("*/generation-*"))
+
+
+def together(pool, trees, *command):
+    with ThreadPoolExecutor(len(trees)) as executor:
+        return list(executor.map(lambda tree: pool_run(pool, tree, *command), trees))
+
+
+def main():
+    root = Path(tempfile.mkdtemp(prefix="skiff-pool-",
+                                 dir=os.environ.get("TMPDIR") or "/tmp")).resolve()
+    os.environ["CARGO_HOME"] = str(root / "cargo-home")
+    trees, pool = fixture(root), root / "pool"
+
+    for name, offsets in (("cold", [0, 1, 2, 3]), ("hot", [0, 1, 2, 3]), ("swapped", [3, 2, 1, 0])):
+        for tree, value in zip(trees, offsets):
+            offset(tree, value)
+        rows = together(pool, trees, "run")
+        check([r["stdout"].strip() for r in rows] == [str(40 + v) for v in offsets],
+              name + ": four concurrent trees each print their own value", rows)
+        check(sum(r["role"] == "writer" for r in rows) == int(name == "cold"),
+              name + ": one writer when cold, none afterwards", rows)
+        check(all(r["fresh"] == r["external"] == 2 for r in rows if r["role"] == "reader"),
+              name + ": readers compile no external unit", rows)
+        check(len(generations(pool)) == 1, name + ": one generation on disk")
+
+    first = generations(pool)
+    row = pool_run(pool, trees[0], "test")
+    check(row["exit"] == 0 and row["role"] == "writer" and "test dev ... ok" in row["stdout"],
+          "a command that needs new units extends the pool", row)
+    check(row["fresh"] == 2 and row["external"] > 2,
+          "the extension reuses the units already pooled", row)
+    check(len(generations(pool)) == 1 and generations(pool) != first,
+          "the superseded generation is deleted")
+    rows = together(pool, trees[1:], "test")
+    check(all(r["exit"] == 0 and r["role"] == "reader" for r in rows),
+          "other trees then read the extended pool", rows)
+    row = pool_run(pool, trees[0], "run")
+    check(row["role"] == "reader" and row["stdout"].strip() == "43",
+          "earlier commands still hit after the extension", row)
+
+    before = generations(pool)
+    offset(trees[1], "nonsense")
+    row = pool_run(pool, trees[1], "build")
+    check(row["exit"] != 0 and row["role"] == "reader" and "nonsense" in row["stderr"],
+          "an error in local code is reported without touching the pool", row)
+    write(trees[2], "src/main.rs", "fn main() { std::process::exit(3) }\n")
+    row = pool_run(pool, trees[2], "run")
+    check(row["exit"] == 3 and row["role"] == "reader",
+          "a failing program is not mistaken for a cold pool", row)
+    check(generations(pool) == before, "neither case created a generation")
+
+    row = pool_run(pool, trees[0], "build", "--release")
+    check(row["exit"] == 0 and row["role"] == "private",
+          "unsupported arguments fall back to a private build", row)
+
+    row = pool_run(pool, trees[0], "build", extra=["--refresh"], hook="before-switch")
+    check(row["exit"] == 9 and before[0] in generations(pool) and len(generations(pool)) == 2,
+          "a writer killed before the switch leaves the old generation current", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row["role"] == "reader" and generations(pool) == before,
+          "the next run reads it and removes the orphan", row)
+
+    write(trees[3], "Cargo.toml", (trees[3] / "Cargo.toml").read_text()
+          .replace("[dev-dependencies]", "[dev-dependencies]\n# changed"))
+    lock = trees[3] / "Cargo.lock"
+    lock.write_text(lock.read_text() + "\n")
+    row = pool_run(pool, trees[3], "run")
+    old_pool = (pool / "pools" / row["pool"]).parent / pool_run(pool, trees[0], "run")["pool"]
+    check(row["exit"] == 0 and row["role"] == "writer" and len(generations(pool)) == 2,
+          "a different lockfile gets its own sub-pool", row)
+    row = pool_run(pool, trees[3], "run", extra=["--max-bytes", "1"])
+    check(row["exit"] == 0 and row["evicted"] == [old_pool.name]
+          and not old_pool.exists() and len(generations(pool)) == 1,
+          "the quota evicts the idle sub-pool, not the one in use", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43",
+          "an evicted sub-pool is rebuilt on demand", row)
+    print("all checks passed in " + str(root))
+
+
+if __name__ == "__main__":
+    main()

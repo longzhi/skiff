@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Run a Cargo command for one worktree against a shared, read-only pool of
+external dependencies.
+
+    skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--report FILE] -- test --no-run
+
+Scope of this version: worktrees that share one Cargo.lock (the same
+repository at commits with the same lockfile). Each distinct set of inputs
+gets its own sub-pool under POOL/pools/. Local packages are always built in a
+build directory private to the worktree.
+
+How one invocation goes:
+
+1. Reader. Pin the current generation of the sub-pool and run Cargo with a
+   private build directory whose external package directories are links into
+   that generation. The generation is read-only, so this can only succeed if
+   every external unit the command needs is already there.
+2. Writer. If the reader could not finish for a reason other than an error in
+   local code, take the writer lock, start a new generation seeded with hard
+   links to every complete unit of the current one, run the same command
+   again, keep the complete units, seal the generation read-only and switch
+   `current` to it with one rename.
+3. Private fallback. If the pool cannot serve the command at all (unsupported
+   Cargo, unsupported arguments, unexpected layout, a writer that failed
+   without a local error), run plain Cargo in a build directory private to
+   the worktree. Slower, but always the same result as ordinary Cargo.
+
+Afterwards superseded generations that no reader holds are deleted, and if
+--max-bytes is set, idle sub-pools are evicted least-recently-used first.
+"""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+LAYOUT_FLAG = "build-dir-new-layout"
+POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
+PRIVATE_ONLY_ARGS = ("--release", "-r", "--profile", "--target", "--target-dir",
+                     "--config", "--manifest-path", "--message-format", "-Z")
+
+
+class Unsupported(Exception):
+    """The pool cannot serve this command; the private fallback can."""
+
+
+def log(text):
+    sys.stderr.write("skiff-pool: " + text + "\n")
+
+
+def checkpoint(name):
+    """Tests replace this to interrupt a writer at a named point."""
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def version(tool, *args):
+    return subprocess.check_output([tool, *args], text=True).strip()
+
+
+@contextmanager
+def flock(path, shared=False, blocking=True):
+    """Yield True while the lock is held, or False if it was busy."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        try:
+            fcntl.flock(handle, mode | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def remove_tree(path):
+    """Delete a tree that may have been sealed read-only."""
+    trash = path.with_name(".trash-" + uuid.uuid4().hex)
+    try:
+        path.rename(trash)
+    except FileNotFoundError:
+        return
+    for directory, _, _ in os.walk(trash):
+        os.chmod(directory, 0o700)
+    shutil.rmtree(trash, ignore_errors=True)
+
+
+def tree_bytes(root):
+    seen, total = set(), 0
+    for directory, _, files in os.walk(root):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(directory, name))
+            except FileNotFoundError:
+                continue
+            if st.st_ino not in seen:
+                seen.add(st.st_ino)
+                total += st.st_blocks * 512
+    return total
+
+
+# ---------------------------------------------------------------- inputs
+
+def split_command(command):
+    command = list(command) or ["build"]
+    if command[0] not in POOLED:
+        raise Unsupported("subcommand not pooled: " + command[0])
+    own = command[1:command.index("--")] if "--" in command else command[1:]
+    for arg in own:
+        if arg.startswith(PRIVATE_ONLY_ARGS):
+            raise Unsupported("argument not pooled: " + arg)
+    return command
+
+
+def inputs(cargo, project):
+    """Return (key, external package ids -> names, extra cargo flags)."""
+    cargo_version = version(cargo, "-V")
+    unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
+    listed = LAYOUT_FLAG in subprocess.run(
+        [cargo, "-Z", "help"], capture_output=True, text=True).stdout
+    if listed and not unstable:
+        raise Unsupported("this Cargo needs nightly for the per-unit layout")
+    if not listed and "nightly" not in cargo_version:
+        raise Unsupported("per-unit build layout not available: " + cargo_version)
+    flags = ["-Z" + LAYOUT_FLAG] if listed else []
+    compiler = version(os.environ.get("RUSTC", "rustc"), "-vV")
+    host = next(line.split(": ", 1)[1] for line in compiler.splitlines()
+                if line.startswith("host: "))
+    meta = json.loads(subprocess.check_output(
+        [cargo, "metadata", "--locked", "--format-version=1",
+         "--filter-platform", host], cwd=project, text=True))
+    local = {p["name"] for p in meta["packages"] if p["source"] is None}
+    # An external package that shares a name with a local one stays private:
+    # the layout keys directories by name, and local code must never be pooled.
+    packages = {p["id"]: p["name"] for p in meta["packages"]
+                if p["source"] is not None and p["name"] not in local}
+    key = {
+        "format": 2,
+        "cargo": cargo_version,
+        "rustc": compiler,
+        "lock": digest(Path(meta["workspace_root"]) / "Cargo.lock"),
+        "packages": sorted(packages),
+        "flags": flags,
+        "env": {name: os.environ.get(name) for name in (
+            "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
+            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")},
+    }
+    return key, packages, flags
+
+
+# ----------------------------------------------------------- running cargo
+
+def point_view(view, names, units, create):
+    layout = view / "debug" / "build"
+    layout.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        dest = units / name
+        if create:
+            dest.mkdir(exist_ok=True)
+        link = layout / name
+        if link.exists() and not link.is_symlink():
+            raise Unsupported("unexpected directory in private build view")
+        if not link.is_symlink() or os.readlink(link) != str(dest):
+            tmp = layout / (".link-" + uuid.uuid4().hex)
+            tmp.symlink_to(dest, target_is_directory=True)
+            os.replace(tmp, link)
+
+
+def run_cargo(cargo, flags, command, project, view, target, units, packages):
+    """Run the command. Return a dict with what Cargo reported."""
+    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(view),
+               CARGO_TARGET_DIR=str(target))
+    cmd = [cargo, *flags, command[0], "--locked", "--message-format=json",
+           *command[1:]]
+    seen = fresh = 0
+    complete, finished, local_error, misplaced = set(), None, False, False
+    with subprocess.Popen(cmd, env=env, cwd=project, stdout=subprocess.PIPE,
+                          text=True, errors="replace") as proc:
+        for line in proc.stdout:
+            msg = None
+            if line.startswith('{"reason":'):
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    pass
+            if msg is None:  # output of the program or the tests
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                continue
+            reason = msg["reason"]
+            shared = msg.get("package_id") in packages
+            if reason == "compiler-message":
+                sys.stderr.write(msg["message"].get("rendered") or "")
+                if msg["message"].get("level") == "error" and not shared:
+                    local_error = True
+            elif reason == "build-finished":
+                finished = msg["success"]
+            elif reason == "build-script-executed":
+                out = Path(msg["out_dir"]).resolve()
+                if shared and units in out.parents:
+                    complete.add(str(out.parent.relative_to(units)))
+            elif reason == "compiler-artifact":
+                for filename in msg["filenames"]:
+                    path = Path(filename).resolve()
+                    in_pool = units in path.parents
+                    if shared != in_pool:
+                        misplaced = True
+                    elif shared:
+                        complete.add("/".join(path.relative_to(units).parts[:2]))
+                if shared:
+                    seen += 1
+                    fresh += int(msg["fresh"])
+                    checkpoint("unit")
+        code = proc.wait()
+    return {"code": code, "built": finished, "local_error": local_error,
+            "misplaced": misplaced, "external": seen, "fresh": fresh,
+            "complete": complete}
+
+
+# -------------------------------------------------------------- generations
+
+def read_manifest(gen):
+    return json.loads((gen / "manifest.json").read_text())
+
+
+def seed(new_units, old, manifest):
+    """Hard-link every complete unit of the old generation into the new one."""
+    old_units = old / "units"
+    for unit in manifest["units"]:
+        for directory, _, files in os.walk(old_units / unit):
+            rel = Path(directory).relative_to(old_units)
+            (new_units / rel).mkdir(parents=True, exist_ok=True)
+            for name in files:
+                os.link(Path(directory) / name, new_units / rel / name)
+
+
+def seal(gen, key, complete, old, old_manifest):
+    """Drop incomplete units, record digests, make the generation read-only."""
+    units = gen / "units"
+    for package in units.iterdir():
+        for unit in package.iterdir():
+            if unit.is_dir() and package.name + "/" + unit.name not in complete:
+                shutil.rmtree(unit)
+    files = {}
+    for path in sorted(units.rglob("*")):
+        if path.is_symlink():
+            raise Unsupported("links inside external artifacts")
+        if not path.is_file():
+            continue
+        rel = str(path.relative_to(units))
+        known = old_manifest["files"].get(rel) if old_manifest else None
+        if known and os.path.samestat(path.stat(), (old / "units" / rel).stat()):
+            files[rel] = known  # same inode as the sealed, read-only original
+        else:
+            files[rel] = digest(path)
+    manifest = {"key": key, "units": sorted(complete), "files": files}
+    (gen / "manifest.json").write_text(json.dumps(manifest, sort_keys=True))
+    for path in list(gen.rglob("*")) + [gen]:
+        path.chmod(path.stat().st_mode & ~0o222)
+
+
+def pin(pool):
+    """Take a shared lease on the current generation. Return (path, stack)."""
+    current = pool / "current"
+    for _ in range(100):
+        if not current.is_symlink():
+            return None, None
+        gen = pool / os.readlink(current)
+        lease = flock(pool / "leases" / gen.name, shared=True)
+        lease.__enter__()
+        if (gen / "manifest.json").is_file():
+            return gen, lease
+        lease.__exit__(None, None, None)
+    raise Unsupported("could not pin a generation")
+
+
+def collect(pool):
+    """Delete generations that are neither current nor leased. Caller holds
+    the writer lock, so no generation is being written."""
+    current = pool / "current"
+    keep = os.readlink(current) if current.is_symlink() else None
+    removed = 0
+    for gen in pool.glob("generation-*"):
+        if gen.name == keep:
+            continue
+        with flock(pool / "leases" / gen.name, blocking=False) as free:
+            if free:
+                remove_tree(gen)
+                (pool / "leases" / gen.name).unlink(missing_ok=True)
+                removed += 1
+    return removed
+
+
+def enforce_quota(pools, mine, max_bytes):
+    """Evict idle sub-pools, least recently used first, until under quota."""
+    evicted = []
+    if not max_bytes:
+        return evicted
+    others = sorted((p for p in pools.iterdir()
+                     if p.is_dir() and p != mine and not p.name.startswith(".")),
+                    key=lambda p: (p / "last-used").stat().st_mtime
+                    if (p / "last-used").exists() else 0)
+    for victim in others:
+        if tree_bytes(pools) <= max_bytes:
+            break
+        with flock(victim / "use.lock", blocking=False) as idle:
+            if idle:
+                remove_tree(victim)
+                evicted.append(victim.name)
+    if tree_bytes(pools) > max_bytes:
+        log("over quota; the remaining sub-pools are in use")
+    return evicted
+
+
+@contextmanager
+def use(pool):
+    """Hold the sub-pool against eviction for the whole invocation."""
+    while True:
+        pool.mkdir(parents=True, exist_ok=True)
+        path = pool / "use.lock"
+        with path.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            try:
+                same = os.path.samestat(os.fstat(handle.fileno()), path.stat())
+            except FileNotFoundError:
+                same = False
+            if same:  # otherwise the sub-pool was evicted while we waited
+                (pool / "last-used").write_text(str(time.time()))
+                yield
+                return
+
+
+# -------------------------------------------------------------------- main
+
+def pooled(root, project, cargo, command, refresh, max_bytes):
+    command = split_command(command)
+    if os.geteuid() == 0:
+        raise Unsupported("root ignores read-only permissions")
+    key, packages, flags = inputs(cargo, project)
+    key_id = hashlib.sha256(
+        json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+    pools = root / "pools"
+    pool = pools / key_id
+    tree = root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
+    tree.mkdir(parents=True, exist_ok=True)
+    (tree / "project").write_text(str(project))
+    view, target = tree / "views" / key_id, tree / "target"
+    names = set(packages.values())
+    report = {"pool": key_id, "target": str(target)}
+
+    def attempt(units, writer):
+        point_view(view, names, units, writer)
+        return run_cargo(cargo, flags, command, project, view, target,
+                         units, packages)
+
+    def finish(result, role, gen):
+        report.update(role=role, generation=gen.name, code=result["code"],
+                      external=result["external"], fresh=result["fresh"])
+        return report
+
+    def publish(old, old_manifest):
+        gen = pool / ("generation-" + uuid.uuid4().hex)
+        with flock(pool / "leases" / gen.name, shared=True):
+            units = gen / "units"
+            units.mkdir(parents=True)
+            try:
+                if old:
+                    seed(units, old, old_manifest)
+                result = attempt(units, True)
+                if result["misplaced"]:
+                    raise Unsupported("unexpected Cargo output layout")
+                # Cargo exited by itself, so every unit it reported is whole,
+                # even if a later unit or local code failed.
+                complete = result["complete"] | set(
+                    old_manifest["units"] if old_manifest else ())
+                checkpoint("before-seal")
+                seal(gen, key, complete, old, old_manifest)
+                tmp = pool / (".next-" + gen.name)
+                tmp.symlink_to(gen.name, target_is_directory=True)
+                checkpoint("before-switch")
+                os.replace(tmp, pool / "current")
+            except BaseException:
+                remove_tree(gen)
+                raise
+        return result, gen
+
+    def current_name():
+        link = pool / "current"
+        return os.readlink(link) if link.is_symlink() else None
+
+    with use(pool), flock(tree / "build.lock"):
+        for other in (tree / "views").glob("*"):
+            if other.name != key_id and not (pools / other.name).exists():
+                shutil.rmtree(other, ignore_errors=True)
+        try:
+            for _ in range(5):
+                tried = None
+                gen, lease = (None, None) if refresh else pin(pool)
+                if gen is not None:
+                    try:
+                        result = attempt(gen / "units", False)
+                    finally:
+                        lease.__exit__(None, None, None)
+                    if result["misplaced"]:
+                        raise Unsupported("unexpected Cargo output layout")
+                    if result["fresh"] != result["external"]:
+                        raise Unsupported("a reader wrote into the pool")
+                    if result["built"] or result["local_error"]:
+                        return finish(result, "reader", gen)
+                    tried = gen.name
+                    log("the pool lacks a unit this command needs; extending it")
+                with flock(pool / "writer.lock"):
+                    if not refresh and current_name() != tried:
+                        continue  # another writer published meanwhile: read again
+                    old = pool / tried if tried else None
+                    result, gen = publish(old, read_manifest(old) if old else None)
+                    report["collected"] = collect(pool)
+                if not (result["built"] or result["local_error"]):
+                    raise Unsupported("the build failed outside local code")
+                return finish(result, "writer", gen)
+            raise Unsupported("the pool kept changing")
+        finally:
+            with flock(pool / "writer.lock", blocking=False) as free:
+                if free:
+                    collect(pool)
+            report["evicted"] = enforce_quota(pools, pool, max_bytes)
+
+
+def private(root, project, cargo, command):
+    tree = root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
+    tree.mkdir(parents=True, exist_ok=True)
+    (tree / "project").write_text(str(project))
+    env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(tree / "fallback"),
+               CARGO_TARGET_DIR=str(tree / "target"))
+    with flock(tree / "build.lock"):
+        code = subprocess.call([cargo, *(command or ["build"])], env=env, cwd=project)
+    return {"role": "private", "code": code, "target": str(tree / "target")}
+
+
+def run(root, project, command, refresh=False, max_bytes=0):
+    root, project = Path(root).resolve(), Path(project).resolve()
+    cargo = os.environ.get("CARGO", "cargo")
+    try:
+        return pooled(root, project, cargo, command, refresh, max_bytes)
+    except Unsupported as reason:
+        log("private build (" + str(reason) + ")")
+        return dict(private(root, project, cargo, command), reason=str(reason))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Run a Cargo command against a shared pool of external dependencies.",
+        usage="%(prog)s POOL PROJECT [options] -- CARGO_SUBCOMMAND [ARGS...]")
+    parser.add_argument("pool", type=Path)
+    parser.add_argument("project", type=Path)
+    parser.add_argument("--refresh", action="store_true",
+                        help="rebuild the sub-pool from nothing")
+    parser.add_argument("--max-bytes", type=int,
+                        default=int(os.environ.get("SKIFF_POOL_MAX_BYTES", "0")),
+                        help="evict idle sub-pools above this size")
+    parser.add_argument("--report", type=Path, help="write a JSON report here")
+    argv = sys.argv[1:]
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
+    report = run(args.pool, args.project, command, args.refresh, args.max_bytes)
+    if args.report:
+        args.report.write_text(json.dumps(report, sort_keys=True))
+    log(" ".join(k + "=" + str(report[k]) for k in
+                 ("role", "external", "fresh", "reason") if k in report))
+    sys.exit(report["code"])
+
+
+if __name__ == "__main__":
+    main()

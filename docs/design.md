@@ -741,6 +741,21 @@ Fix the machine and the toolchain. Change the return value of a leaf function.
 Start timing at the save and stop when the process first prints the new value.
 Measure with one worktree and with four concurrent worktrees, and report p50 and p95.
 
+### After phase 1: sharing across repositories
+
+Phase 1 shares external dependencies between worktrees that have the same
+`Cargo.lock`. That covers the largest measured case (72% of identical
+dependency bytes sit in worktrees of one repository) and is the case of several
+agents working in parallel. Sharing between different repositories is a
+committed follow-up, not dropped. It starts once the same-lockfile pool is
+stable, and needs two changes: the compatibility key moves from the whole
+lockfile to the single build unit, and units are published one at a time
+instead of as a whole generation. The phase 1 pool already extends a generation
+with hard links to the units it has, which is the mechanism this builds on. The
+open risk is the one measured earlier: units with the same name whose metadata
+differs (error E0460), so every reused unit has to be checked by identity, not
+by name.
+
 ### Phase 1 acceptance experiment
 
 1. Two independent repositories build a common dependency in the same
