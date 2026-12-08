@@ -102,8 +102,9 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - A worktree whose incremental cache was deleted rebuilds nothing until its
   next edit; that build is then slower once (10.6 s against 3.7 s on one
   project). Caches are deleted only for worktrees no invocation is using.
-- Build output is in the worktree's private directory, not in `./target`.
-  Anything that looks for `target/debug/...` in the worktree does not find it.
+- Finished programs stay where plain Cargo puts them, normally `./target`,
+  so the quota does not cover them. Only intermediate files are in the
+  worktree's private directory.
 - A Cargo started by the tests or the program of a pooled build is the real
   one and builds as plain Cargo would.
 - The generated debugger files map the standard library only if its source

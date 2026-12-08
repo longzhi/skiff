@@ -7,8 +7,8 @@ Cargo unchanged.
     SKIFF_POOL_OFF=1  pass everything to the real Cargo
     SKIFF_REAL_CARGO  the real Cargo (default: the next `cargo` on PATH)
 
-The other SKIFF_POOL_* variables are read by skiff_pool.py. Build output goes
-to the worktree's private directory under the pool root, not to ./target.
+The other SKIFF_POOL_* variables are read by skiff_pool.py. Finished programs
+stay in ./target as with plain Cargo.
 """
 import os
 from pathlib import Path

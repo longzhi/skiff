@@ -256,7 +256,7 @@ def inputs(cargo, project, debug_deps, root):
                  if packages[i] == name]
         dirs[name] = name + "-" + hashlib.sha256(
             json.dumps(ident).encode()).hexdigest()[:16]
-    return key, packages, flags, policy, dirs, compiler
+    return key, packages, flags, policy, dirs, compiler, Path(meta["target_directory"])
 
 
 def debugger_files(tree, workspace, compiler):
@@ -721,14 +721,16 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs, compiler = inputs(cargo, project, debug_deps, root)
+    key, packages, flags, policy, dirs, compiler, target = inputs(cargo, project, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
     pool = pools / key_id
     tree = tree_dir(root, workspace)
-    view, target = tree / "views" / key_id, tree / "target"
-    report = {"pool": key_id, "target": str(target)}
+    # Intermediate files go to the private directory; the finished programs
+    # stay where plain Cargo puts them, normally ./target in the worktree.
+    view = tree / "views" / key_id
+    report = {"pool": key_id, "target": str(target), "private": str(tree)}
 
     def attempt(units, writer):
         point_view(view, dirs, units, writer)
@@ -841,10 +843,10 @@ def private(root, project, workspace, cargo, command):
             code = subprocess.call([cargo, *command], cwd=project)  # as asked
         else:
             code = subprocess.call(
-                [cargo, command[0], "--target-dir", str(tree / "target"), "--config",
+                [cargo, command[0], "--config",
                  "build.build-dir=" + json.dumps(str(tree / "fallback")), *command[1:]],
                 cwd=project)
-    return {"role": "private", "code": code, "target": str(tree / "target")}
+    return {"role": "private", "code": code, "private": str(tree)}
 
 
 def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",

@@ -226,6 +226,7 @@ def main():
     quota = skiff_pool.tree_bytes(pool) - sum(map(skiff_pool.tree_bytes, caches)) - 1
     row = pool_run(pool, trees[0], "run", extra=["--max-bytes", str(quota)])
     left = skiff_pool.read_manifest(pool / "pools" / plain / "current")["units"]
+    early = row["evicted"]
     check(row["exit"] == 0 and row["role"] == "reader" and row["stdout"].strip() == "43"
           and "pools/%s/units" % plain in row["evicted"] and other.exists()
           and 0 < len(left) < len(units) and len(generations(pool)) == 2,
@@ -242,8 +243,9 @@ def main():
           and not (pool / "pools" / plain).exists() and len(generations(pool)) == 1,
           "a quota of one byte evicts the idle pool, not the units just used", row)
     left = [p.name for p in (pool / "private").iterdir() if not p.name.startswith(".")]
-    check(len(left) == 1 and sum(e.startswith("private/") and e.count("/") == 1 for e in row["evicted"]) == 3
-          and Path(row["target"]).parent.name == left[0],
+    check(len(left) == 1 and sum(e.startswith("private/") and e.count("/") == 1
+                               for e in early + row["evicted"]) == 3
+          and Path(row["private"]).name == left[0],
           "and the private directories of the idle worktrees, not its own", row)
     row = pool_run(pool, trees[0], "run", extra=["--max-bytes", "1"])
     check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43"
@@ -291,12 +293,12 @@ def main():
     check(row["exit"] != 0 and "not an external package" in row["stderr"],
           "an unknown package name is refused", row)
     row = pool_run(pool, trees[3], "run")
-    gone = Path(row["target"]).parent
+    gone = Path(row["private"])
     git(root / "source", "worktree", "remove", "--force", str(trees[3]))
     row = pool_run(pool, trees[0], "run")
     kept = [p for p in gone.rglob("*") if p.is_symlink()]
     check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name]
-          and not (gone / "target").exists() and kept and all(p.exists() for p in kept)
+          and not (gone / "debugger").exists() and kept and all(p.exists() for p in kept)
           and not [p for p in gone.rglob("*") if p.is_file() and p.name != "build.lock"
                    and not p.is_symlink() and gone / "views" not in p.parents],
           "the private directory of a deleted worktree is emptied without a quota, "
@@ -305,11 +307,11 @@ def main():
     check(row["evicted"] == [], "and it is not reported again", row)
 
     def caches(row):
-        return list(Path(row["target"]).parent.glob("views/*/*/incremental"))
+        return list(Path(row["private"]).glob("views/*/*/incremental"))
 
     offset(trees[1], 1)
     idle = pool_run(pool, trees[1], "run")
-    entry = "private/%s/incremental" % Path(idle["target"]).parent.name
+    entry = "private/%s/incremental" % Path(idle["private"]).name
     row = pool_run(pool, trees[0], "run")
     check(caches(idle) and caches(row) and row["evicted"] == [],
           "incremental caches are left alone without a quota or an age limit", row)
@@ -388,7 +390,7 @@ def main():
     proc = cargo(trees[0] / "src", "run")
     last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
     check(proc.returncode == 0 and proc.stdout.strip() == "43" and last["role"] == "reader"
-          and last["tree"] == Path(row["target"]).parent.name
+          and last["tree"] == Path(row["private"]).name
           and len((pool / "log.jsonl").read_text().splitlines()) == len(lines) + 1,
           "through the forwarder, from a subdirectory, `cargo run` reads the pool "
           "and uses the worktree's one private directory", [proc.stdout, proc.stderr, last])
