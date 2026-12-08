@@ -298,6 +298,86 @@ of 26.5 for one worktree and 33.6 for a response among four. Where the five
 seconds go, type checking, code generation, linking or starting the test, has
 not been measured.
 
+## 2026-12-08: a shared build directory under concurrency, and where 5 s go
+
+The same host. Existing projects were only read.
+
+### Four worktrees sharing one build directory
+
+Cargo and rustc 1.102.0-nightly. Four worktrees of project A at one commit,
+built at the same time from empty directories, each with its own
+`CARGO_TARGET_DIR` and all with one `CARGO_BUILD_BUILD_DIR`.
+
+| Worktree | Concurrent build | Waiting for the build directory lock | Dependencies compiled | Sequential build |
+| --- | --- | --- | --- | --- |
+| A0 | 34.887 s | 33.822 s | 0 | 34.393 s |
+| A1 | 34.811 s | 0.000 s | 371 | 0.214 s |
+| A2 | 34.957 s | 33.899 s | 0 | 0.218 s |
+| A3 | 35.029 s | 33.968 s | 0 | 0.212 s |
+
+Concurrent and sequential runs both took 35.0 s, compiled 371 dependency units
+and reused 1,113 of 1,484, with 1.541 GiB of new exclusive space. Four separate
+build directories built concurrently took 65.934 s and compiled 1,484 units.
+One worktree compiles while the other three wait for the lock: with a shared
+build directory the builds are serial.
+
+**A correctness failure.** The four worktrees were then given local source that
+prints 40, 41, 42 and 43, and built with a plain `cargo build`. All four builds
+succeeded. Run from their own target directories, the programs printed 42, 42,
+42, 42. With four separate build directories they printed 40, 41, 42, 43.
+`cargo test` showed the same: 9 of 12 reads returned another tree's value.
+Rerunning in sequence with unchanged source still gave 3 wrong out of 4.
+
+Case 04 in [acceptance/](../acceptance/README.md) reproduces this on Linux with
+cargo 1.97.0 using four copies of one small package.
+
+Stable Cargo 1.98.0 supports `CARGO_BUILD_BUILD_DIR` too. The earlier sequence
+A0, B, A1, A2 took 126.875 s, compiled 591 units, hit 900 of 1,491 (60.36%) and
+added 4.859 GiB of exclusive space. The independent project B reused 158 of 378
+units (41.80%). One trial of the nightly's `-Zfine-grain-locking` had not
+finished after 120.7 s with all four processes waiting on file locks; a single
+timeout does not establish the cause.
+
+**What it shows.** A shared build directory is safe only for content that is the
+same in every tree. It can hand a tree another tree's program while every build
+reports success, so exit codes, freshness, signatures and hit rates do not
+detect the failure. Only the programs' output does.
+
+### Where the time between saving and seeing goes
+
+Project A, the same leaf function and test as before, stable cargo and rustc
+1.98.0, 20 runs per linker after warm-up, order alternated.
+
+| | System linker (Apple ld) | Mach-O LLD 23.1.7 |
+| --- | --- | --- |
+| Save to new value, p50 | 5.642 s | 6.140 s |
+| Save to new value, p95 | 5.719 s | 6.217 s |
+| of which the link driver, p50 | 0.329 s | 0.565 s |
+
+The 5.642 s with the system linker break down as follows.
+
+| Step | Time |
+| --- | --- |
+| Save until the local rustc starts | 0.221 s |
+| rustc start until it invokes the link driver | 4.128 s |
+| Link driver | 0.329 s |
+| Link return until rustc exits | 0.011 s |
+| rustc exit until the test runner starts | 0.015 s |
+| Runner ready until the new value is read | 0.936 s |
+
+Only one local test crate is recompiled; 372 dependency units stay fresh. Inside
+the compiler, one warm edit under `-Ztime-passes` showed macro expansion 1.452 s,
+name resolution 0.135 s, type checking 0.164 s, MIR borrow checking 0.051 s,
+`codegen_crate` 0.737 s, LLVM passes 0.648 s and serialising the incremental
+dependency graph 0.303 s. These timings nest and overlap and cannot be added up.
+
+A warm `cargo check` after the same edit took 1.483 s (median of five).
+
+**What it shows.** Linking is 5.8% of the total and a faster linker made things
+slower. Removing linking entirely would leave about 5.3 s. The time is in the
+compiler, where macro expansion is the largest single item and type checking is
+small, and in 0.94 s between starting the test and reading its output.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

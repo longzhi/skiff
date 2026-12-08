@@ -30,3 +30,5 @@ jobs:
         run: python3 acceptance/run.py --mode cached
       - name: Acceptance case 03, link modes
         run: sh acceptance/cases/03-image-identity/demo.sh
+      - name: Acceptance case 04, shared build directory
+        run: sh acceptance/cases/04-shared-build-dir/demo.sh

@@ -484,6 +484,11 @@ Linux with cargo 1.97.0.
 | 2 | The application calls only `ok()` of a dependency. A private, never-called function in the dependency is changed to return the wrong type. | `cargo run` fails with E0308. The program does not start. | Finish the full semantic check before reporting success or starting the program. |
 | 3 | Link one C object file statically and dynamically, and ask `dladdr` which image an internal static variable belongs to. | Static linking reports the main program. Dynamic linking reports the shared library. | Link from each program's own manifest by default. Use a dynamic image only for targets whose behaviour is unchanged. |
 
+A fourth case came from measurement, not from the review: four source trees of
+one package, each returning a different value, built with one shared build
+directory. Every build succeeds and the trees can run each other's program.
+Any sharing scheme must make each tree run its own value. Acceptance case 04.
+
 ### The minimal experiment
 
 The riskiest goal is the part of "good" that says build results match rustc. Two
@@ -623,11 +628,12 @@ Every performance figure in this document is a design target. None has been meas
   and on the workspace's own code, and neither has been measured.
 - How should the superseded artifacts be evicted when debug info is restored
   for a dependency? Without eviction the variant uses more disk than full debug info.
-- Where do the 5.2 s between saving a change and seeing its result go: type
-  checking, code generation, linking, or starting the test? The answer decides
-  what the later phases build first. A faster linker alone may recover much of it.
-- Can several builds write to one shared build directory at the same time
-  without waiting on each other, and does sharing it work on the stable toolchain?
+- Can macro expansion be skipped after an edit that does not touch a macro's
+  input? It is the largest single item in the compiler for the edit measured.
+- What takes 0.94 s between starting the test program and reading its output?
+  It is outside the compiler and nearly five times the 0.2 s target.
+- Is running four worktrees' programs from one shared build directory a
+  supported use of Cargo, and should the wrong-program result be reported upstream?
 - Which targets can safely share a dynamic image? The rule is not yet defined.
   Where it is off, each test binary still takes its own disk space.
 - What is a sensible default memory budget? This needs measurement on large projects.
@@ -645,8 +651,8 @@ The roadmap has five phases. Progress is decided by gates, not dates.
 flowchart TB
     p0["Phase 0: validate the assumptions<br/>scan existing projects for duplication; measure check against full build"]
     g0{"Gate: measured duplication and gap<br/>reach a threshold (to be set)"}
-    p1["Phase 1: sharing on the official toolchain<br/>Cargo's shared build directory plus a thin layer:<br/>quota and eviction, path remapping, debug info policy"]
-    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact"}
+    p1["Phase 1: sharing on the official toolchain<br/>share external dependencies only, through Cargo's build directory;<br/>quota and eviction, path remapping, debug info policy"]
+    g1{"Gate: two repositories build concurrently;<br/>a common dependency is compiled once and stored once;<br/>at least 12 GiB less disk on the measured workload, debugging intact;<br/>four worktrees with different edits each run their own value"}
     p2["Phase 2: front end<br/>query system plus the shared semantic libraries;<br/>one pinned rustc version; takes over editor and check"]
     g2{"Gate: counterexamples 1 and 2 agree in the three-way comparison;<br/>accept and reject results match on the top crates"}
     p3["Phase 3: development back end<br/>single-pass back end, shared object files, image patching,<br/>symbol service, affected-tests-only"]
@@ -660,13 +666,22 @@ build directory already compiles 60% fewer dependency units across two
 repositories and two extra worktrees, with every unit of an extra worktree
 reused. Phase 1 builds on it and adds what it lacks: a disk quota with eviction,
 consistent path remapping so that artifacts do not depend on where they were
-built, and a debug info policy. Whether several builds can write to one shared
-build directory at the same time, and whether this works on the stable
-toolchain, must be measured first.
+built, and a debug info policy. Sharing is limited to external dependencies. A shared build directory is safe
+only for content that is the same in every tree: four worktrees with different
+local source all built successfully and then ran one another's program,
+because a local package has the same build-unit identity in every worktree.
+Local packages therefore stay per worktree until they can be keyed by source
+content. Builds that share a build directory also run one at a time, waiting on
+its lock. Sharing works on the stable toolchain.
 
-The later phases are justified by one measurement: 5.2 s from saving a change to
-seeing its result. What those phases contain depends on where that time goes,
-which has not been measured. If a gate
+The later phases are justified by one measurement: 5.6 s from saving a change to
+seeing its result. About 4.1 s of it is the compiler rebuilding one test crate,
+0.94 s passes between starting the test and reading its output, and linking is
+0.33 s. Inside the compiler the largest single item is macro expansion at about
+1.45 s; type checking is 0.16 s. The first thing the later phases must do is
+therefore to stop redoing work an edit did not affect, macro expansion first,
+and to remove fixed per-invocation costs with a resident engine. Caching type
+checking per function is not where the time is. If a gate
 is not passed, work stops for a reassessment instead of continuing.
 
 ### Measuring phase 0
