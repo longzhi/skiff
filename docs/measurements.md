@@ -444,6 +444,64 @@ isolated, and four concurrent trees each get their own correct result. What was
 verified is concurrent reading of a warm pool. Several writers missing the same
 unit in a cold pool has not been verified.
 
+## 2026-12-08: first-run cost, Relink Don't Rebuild, a cold pool, and one fix
+
+The same host and project A. First-run tests used Rust 1.98.0, the rest rustc
+1.102.0-nightly.
+
+### The first-run cost of a new binary
+
+Terminal has the developer tools exemption. Eight independently linked versions
+per configuration, timed from exec to the first correct output.
+
+| Newly linked file | Started by the coding agent, p50 / p95 | Started from Terminal, p50 / p95 |
+| --- | --- | --- |
+| Minimal test, 0.98 MiB | 308.0 / 347.5 ms | 3.1 / 3.5 ms |
+| Medium test, 17.11 MiB | 398.5 / 626.9 ms | 3.1 / 3.6 ms |
+| Project A, 86.04 MiB | 901.3 / 973.7 ms | 7.5 / 7.9 ms |
+| Project A main program unchanged, only a 409 KiB library replaced | 293.4 / 438.4 ms | 6.0 / 6.2 ms |
+
+Rerunning the same project A binary took 4.9 ms and 5.2 ms at p50. The two
+columns compare two launch contexts; the exemption was not toggled within one
+terminal as a causal control.
+
+**What it shows.** The 0.9 s is a security check on first execution that the
+exemption removes. Processes started by a tool without the exemption still pay it.
+
+### Relink Don't Rebuild
+
+The switch named by the tracking issue, `public_api_hash`, is not listed by the
+nightly's `-Z help`, and `rustc -Zpublic-api-hash=yes` fails with "unknown
+unstable option". There is no "enabled" measurement. With the default
+configuration, editing a leaf function body in a small crate sent both that
+crate and the downstream test crate through rustc again.
+
+### Four worktrees and an empty pool of external dependencies
+
+| Strategy | Total time | External units compiled | Output of the four trees |
+| --- | --- | --- | --- |
+| One write lock held for the whole Cargo build | 76.821 s | 371, each once | 40, 41, 42, 43 |
+| One writer publishes atomically, the others then read concurrently | 54.811 s | 371, each once | 40, 41, 42, 43 |
+
+In the second strategy three trees waited about 40.1 s and then built their
+local code concurrently, each hitting 371 of 371 external units. The 4,495 pool
+files had the same paths and content hash when sealed and after the readers
+finished, and the public entry never pointed at a partial pool. Single runs; no
+crash or power loss was injected.
+
+### Embedding one large file once
+
+The 76 inclusions of one 1.64 MiB file were replaced by one test-only constant.
+20 alternating runs each after warm-up.
+
+| Version | p50 | p95 |
+| --- | --- | --- |
+| Original | 4.961 s | 5.015 s |
+| Embedded once | 4.322 s | 4.439 s |
+
+The default Rust test suite passed 1,098 of 1,098 on the rewritten version, and
+the 84 ignored tests gave the same 49 passes and 35 failures on both versions.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
