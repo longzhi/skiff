@@ -465,8 +465,22 @@ Rerunning the same project A binary took 4.9 ms and 5.2 ms at p50. The two
 columns compare two launch contexts; the exemption was not toggled within one
 terminal as a causal control.
 
-**What it shows.** The 0.9 s is a security check on first execution that the
-exemption removes. Processes started by a tool without the exemption still pay it.
+A control followed, in one terminal session with the exemption switched off and
+then on, eight newly linked binaries per group.
+
+| Launch condition | Minimal test, p50 / max | Project A, p50 / max |
+| --- | --- | --- |
+| Terminal, exemption off | 3.1 / 3.7 ms | 8.2 / 11.8 ms |
+| Terminal, exemption on | 7.2 / 8.8 ms | 16.1 / 16.9 ms |
+| Coding agent's host application, exemption on | 336.5 / 429.0 ms | 919.4 / 1026.8 ms |
+
+**What it shows.** The first-run cost of a new binary on this machine varies
+strongly with the launching host. Terminal was fast with the exemption off and
+on, and the agent's host application was slow with it on, so the exemption does
+not explain the difference. The switch state was confirmed by the operator; what
+policy macOS applies to an already running process was not verified
+independently. The data does not attribute the 0.9 s to a particular security
+check, and it does not show that the exemption makes things slower.
 
 ### Relink Don't Rebuild
 
