@@ -10,6 +10,7 @@ the same.
 | [01-impl-in-fn-body](cases/01-impl-in-fn-body) | An `impl` written inside a never-called function is still global | Variant B fails with E0034 |
 | [02-unreachable-dep-error](cases/02-unreachable-dep-error) | A type error in dependency code that is never called still fails the build | Variant B fails with E0308 and the program does not start |
 | [03-image-identity](cases/03-image-identity) | One object file observes a different owning image under static and dynamic linking | Standalone demo, see below |
+| [04-shared-build-dir](cases/04-shared-build-dir) | Trees with different source that share a build directory can run each other's program | Standalone demo, see below |
 
 ## Running
 
@@ -43,6 +44,16 @@ Case 03 exercises link modes, which Skiff does not have yet, so it is not wired
 into the runner. `sh cases/03-image-identity/demo.sh` builds one C object file,
 links it both ways and prints which image the code believes it lives in. It
 needs a C compiler and runs on Linux and macOS.
+
+## Case 04
+
+Case 04 came from measurement. `sh cases/04-shared-build-dir/demo.sh` creates
+four copies of one package that return 40, 41, 42 and 43, builds them with
+separate build directories and with one shared build directory, and prints what
+each tree's program outputs. With cargo 1.97.0 on Linux the shared run printed
+40 four times while every build succeeded. A sharing scheme passes when every
+tree prints its own value. The script does not fail when the hazard is absent,
+so it keeps passing if a later Cargo changes this behaviour.
 
 ## Adding a case
 

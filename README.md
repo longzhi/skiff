@@ -72,11 +72,14 @@ One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
 - **Cargo's shared build directory already delivers most of the sharing.** Across
   two repositories and two extra worktrees it compiled 60% fewer dependency
   units and took 52.6% less time.
-- **An edit takes 5.2 s to show its result today.** That is the measured gap to
-  the 0.2 s goal, and the reason for the later phases.
+- **Sharing a build directory between trees with different source is unsafe.**
+  Four worktrees with different edits all built successfully and then ran one
+  another's program. Only external dependencies are safe to share this way.
+- **An edit takes more than 5 s to show its result today.** Linking is 6% of it.
+  Most of it is the compiler rebuilding one crate, with macro expansion the
+  largest single item, plus 0.94 s to start the test.
 
-Phase 1 therefore builds on Cargo's shared build directory instead of writing
-its own store. It is accepted when it removes at least 12 GiB from this workload
+Phase 1 therefore shares external dependencies through Cargo's build directory instead of writing its own store. It is accepted when it removes at least 12 GiB from this workload
 with debugging intact. Details and caveats are in [docs/measurements.md](docs/measurements.md).
 
 ## What is in this repository
@@ -114,7 +117,7 @@ before the next one starts; see the [roadmap in the design](docs/design.md#roadm
 | Phase | Content |
 | --- | --- |
 | 0 | Validate the assumptions by measurement |
-| 1 | Sharing on the official toolchain: Cargo's shared build directory plus quota, path remapping and a debug info policy |
+| 1 | Sharing on the official toolchain: external dependencies only, through Cargo's build directory, plus quota, path remapping and a debug info policy |
 | 2 | Front end: the query system, pinned to one rustc version |
 | 3 | Development back end: single pass, shared object files, image patching |
 | 4 | Release builds |
