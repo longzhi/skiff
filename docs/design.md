@@ -160,7 +160,9 @@ external packages, so phase 1 provides that separation itself. A cold pool was m
 atomically while the other trees wait and then read concurrently. Four worktrees
 starting from an empty pool finished in 54.8 s, every external unit was compiled
 once, each tree printed its own value, and no half-written entry was observed.
-Not yet tested: a writer that crashes mid-publish.
+The phase 1 tool was then run on the host and on Linux: extending the pool
+rebuilt no local code in the other worktrees, and a writer killed in mid-build
+left the pool usable. Not tested: power loss.
 
 ### Assumption: a purpose-built content-addressed store
 

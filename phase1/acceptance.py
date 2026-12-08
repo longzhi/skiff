@@ -68,17 +68,20 @@ def offset(tree, value):
     write(tree, "private/src/lib.rs", "pub fn offset() -> u32 { %s }\n" % value)
 
 
-def pool_run(pool, tree, *command, extra=(), hook=None):
+def pool_run(pool, tree, *command, extra=(), hook=None, group=False):
+    """With hook, the tool dies at that checkpoint: alone, which orphans a
+    running Cargo, or with group=True together with Cargo and rustc."""
     report = tree.parent / (tree.name + ".report.json")
     report.unlink(missing_ok=True)
     args = [str(pool), str(tree), "--report", str(report), *extra, "--", *command]
     if hook:
         code = ("import os, sys, skiff_pool as s; sys.argv[1:] = %r; "
-                "s.checkpoint = lambda n: n == %r and os._exit(9); s.main()" % (args, hook))
+                "s.checkpoint = lambda n: n == %r and %s; s.main()"
+                % (args, hook, "os.killpg(0, 9)" if group else "os._exit(9)"))
         cmd = [sys.executable, "-c", code]
     else:
         cmd = [sys.executable, str(TOOL), *args]
-    proc = subprocess.run(cmd, capture_output=True, text=True,
+    proc = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True,
                           env=dict(os.environ, PYTHONPATH=str(TOOL.parent)))
     row = json.loads(report.read_text()) if report.exists() else {}
     row.update(exit=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
@@ -128,6 +131,9 @@ def main():
           "the extension reuses the units already pooled", row)
     check(len(generations(pool)) == 1 and generations(pool) != first,
           "the superseded generation is deleted")
+    rows = together(pool, trees[1:], "run")
+    check(all(r["role"] == "reader" and r["local"] == r["local_fresh"] == 2 for r in rows),
+          "the extension does not rebuild local code in the other trees", rows)
     rows = together(pool, trees[1:], "test")
     check(all(r["exit"] == 0 and r["role"] == "reader" for r in rows),
           "other trees then read the extended pool", rows)
@@ -156,6 +162,17 @@ def main():
     row = pool_run(pool, trees[0], "run")
     check(row["exit"] == 0 and row["role"] == "reader" and generations(pool) == before,
           "the next run reads it and removes the orphan", row)
+
+    for group in (False, True):
+        how = "with Cargo" if group else "leaving Cargo running"
+        row = pool_run(pool, trees[0], "build", extra=["--refresh"], hook="unit", group=group)
+        check(row["exit"] in (9, -9) and before[0] in generations(pool),
+              "a writer killed in mid-build, %s, leaves the old generation current" % how, row)
+        rows = together(pool, [trees[0], trees[3]], "run")
+        check([r["stdout"].strip() for r in rows] == ["43", "40"]
+              and all(r["role"] == "reader" for r in rows),
+              "both trees then read it and print their own value", rows)
+        check(generations(pool) == before, "the unfinished generation is removed")
 
     write(trees[3], "Cargo.toml", (trees[3] / "Cargo.toml").read_text()
           .replace("[dev-dependencies]", "[dev-dependencies]\n# changed"))

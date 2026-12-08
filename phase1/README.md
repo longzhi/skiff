@@ -31,20 +31,28 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 
 ## Checked
 
-`acceptance.py` passes 26 checks on Linux with Cargo 1.97 and
-`RUSTC_BOOTSTRAP=1` (to get the per-unit build layout on a stable Cargo, for
-testing only): four concurrent worktrees with different local edits, pool
-extension, a local compile error, a failing program, a writer killed before the
-switch, a second lockfile, and quota eviction.
+`acceptance.py` runs 33 checks on a small fixture: four concurrent worktrees
+with different local edits, pool extension, local code staying fresh in the
+other trees after an extension, a local compile error, a failing program, a
+writer killed before the switch and in mid-build (alone, and together with
+Cargo), a second lockfile, and quota eviction.
+
+| Where | Result |
+|---|---|
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 33 of 33 |
+| macOS, Cargo 1.102.0-nightly | 26 of 26 at commit 2a94f97; the 7 newer checks have not been run there |
+
+On a real project on macOS and on a generated project with registry
+dependencies on Linux: cold, warm and extended pool, no local rebuild in other
+trees after an extension, and recovery from a writer killed in mid-build. The
+numbers are in "The phase 1 pool tool on the host and on Linux" in
+`docs/measurements.md`.
 
 ## Not checked yet
 
-- macOS and the nightly Cargo the prototype was measured on.
-- A real project. The fixture has two external packages.
-- Whether local packages stay fresh in a worktree after another worktree
-  extends the pool.
-- A writer killed in the middle of compiling, and two machines' worth of
-  concurrent writers.
+- Power loss, and a writer killed while sealing.
+- More than one project sharing a machine-wide pool under a quota.
+- The 12 GiB acceptance figure on the measured workload.
 
 ## Known limits
 

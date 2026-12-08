@@ -185,7 +185,7 @@ def run_cargo(cargo, flags, command, project, view, target, units, packages):
                CARGO_TARGET_DIR=str(target))
     cmd = [cargo, *flags, command[0], "--locked", "--message-format=json",
            *command[1:]]
-    seen = fresh = 0
+    seen = fresh = local = local_fresh = 0
     complete, finished, local_error, misplaced = set(), None, False, False
     with subprocess.Popen(cmd, env=env, cwd=project, stdout=subprocess.PIPE,
                           text=True, errors="replace") as proc:
@@ -224,9 +224,13 @@ def run_cargo(cargo, flags, command, project, view, target, units, packages):
                     seen += 1
                     fresh += int(msg["fresh"])
                     checkpoint("unit")
+                else:
+                    local += 1
+                    local_fresh += int(msg["fresh"])
         code = proc.wait()
     return {"code": code, "built": finished, "local_error": local_error,
             "misplaced": misplaced, "external": seen, "fresh": fresh,
+            "local": local, "local_fresh": local_fresh,
             "complete": complete}
 
 
@@ -368,7 +372,8 @@ def pooled(root, project, cargo, command, refresh, max_bytes):
 
     def finish(result, role, gen):
         report.update(role=role, generation=gen.name, code=result["code"],
-                      external=result["external"], fresh=result["fresh"])
+                      external=result["external"], fresh=result["fresh"],
+                      local=result["local"], local_fresh=result["local_fresh"])
         return report
 
     def publish(old, old_manifest):

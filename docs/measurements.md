@@ -516,6 +516,83 @@ The 76 inclusions of one 1.64 MiB file were replaced by one test-only constant.
 The default Rust test suite passed 1,098 of 1,098 on the rewritten version, and
 the 84 ignored tests gave the same 49 passes and 35 failures on both versions.
 
+## 2026-12-08: the phase 1 pool tool on the host and on Linux
+
+`phase1/skiff_pool.py`. Single runs throughout.
+
+### Host: macOS, nightly Cargo, project A
+
+macOS 27.0.1, Apple M2 Ultra, APFS, an ordinary user. Cargo and rustc
+1.102.0-nightly without `RUSTC_BOOTSTRAP`. Tool at commit 2a94f97, unmodified.
+Existing projects were only read; everything new went to `/tmp`.
+`phase1/acceptance.py` passed 26 of 26.
+
+Four worktrees of project A at one commit, 371 external units per build.
+
+| Step | Wall time | Result |
+| --- | --- | --- |
+| Empty pool, four concurrent builds | 47.697 s | One writer compiled 371 units in 36.496 s; three readers, 371 of 371 fresh each |
+| Warm pool, four concurrent builds | 1.116 s | Four readers, 371 of 371 fresh each |
+| Tree 0 runs `test --no-run` | 32.871 s | Writer; 330 of 372 units reused. The read-only attempt first printed Cargo's permission error |
+| Trees 1 to 3 build again, unchanged | 0.949 s | Three readers on the new generation, 371 of 371 fresh; 0 local compiler invocations, counted by a compiler wrapper |
+
+The four programs, run from their own target directories, printed 40, 41, 42,
+43. No step fell back to a private build.
+
+**A writer killed in mid-build.** Tree 0 was started with `--refresh` and the
+tool alone received SIGKILL at the 188th compiler invocation; Cargo was not
+killed. Two generations were on disk. The next build in tree 0 succeeded in
+3.761 s as a reader, 371 of 371 fresh, from the generation published earlier,
+with 3 compiler invocations for its own local package. Afterwards one
+generation remained, with no leftover temporary entries, and the SHA-256 of all
+5,150 files matched its manifest.
+
+**Disk**, APFS exclusive bytes, hard links counted once.
+
+| | Size |
+| --- | --- |
+| Pool root after the steps above | 4.554 GiB |
+| of which shared external units | 1.584 GiB |
+| of which the four private directories | 2.970 GiB |
+| Four separate target directories, same work | 7.793 GiB |
+| Difference | 3.238 GiB (41.6%) |
+
+### Linux: stable Cargo, a generated project
+
+Linux x86-64, 4 cores, cargo and rustc 1.97.0 with `RUSTC_BOOTSTRAP=1`, an
+ordinary user. One generated package with a local path dependency and real
+registry dependencies (188 packages in the lockfile, 130 external units for
+`run`, 154 for `test`), in four worktrees whose local dependency returns 0 to 3.
+
+| Step | Wall time | Result |
+| --- | --- | --- |
+| Plain Cargo, four target directories, concurrent `run` | 98.8 s | 40, 41, 42, 43 |
+| Empty pool, four concurrent `run` | 27.1 s | 40, 41, 42, 43; one writer, three readers at 130 of 130 fresh |
+| Warm pool, four concurrent `run` | 0.9 s | Four readers; external and local units all fresh |
+| Tree 0 runs `test` | 7.5 s | Writer; 127 of 154 units reused |
+| Trees 1 to 3 `run` again, unchanged | 0.7 s | Readers; 130 of 130 external and 2 of 2 local units fresh |
+
+After `run` and `test` in all four trees, plain Cargo held 2.898 GiB and the
+pool root 1.203 GiB, of which 0.565 GiB shared.
+
+A `--refresh` writer in tree 0 was killed after its first external unit, once
+alone (Cargo kept running) and once together with Cargo and rustc. Both times
+the published generation stayed current, all four trees then printed their own
+value as readers, and one generation remained. Tree 0 rebuilt its 2 local
+units; the other trees rebuilt nothing.
+
+### What it shows
+
+- **Extending the pool did not rebuild local code in the other worktrees**, on
+  either system. This was the result that would have forced a design change.
+- **A killed writer left the pool usable** in the three ways tried. The
+  interrupted tree recompiled its own local code afterwards; why has not been
+  examined. Power loss was not tested.
+- **The private directories are now the larger part**: 2.970 of 4.554 GiB on
+  the host. Sharing external units does not touch them.
+- The disk figures are for four worktrees of one project. They are not the
+  12 GiB acceptance figure, which is defined on the 53 build directories.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
