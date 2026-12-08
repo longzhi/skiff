@@ -55,7 +55,7 @@ in [measurements.md](measurements.md).
 | Function-level sharing of dependencies, for disk | Small | Candidate artifacts were 5.78 GiB |
 | Caching type checking per function | Not where the time is | Type checking took 0.16 s of a 5.6 s edit cycle |
 | Not rebuilding a downstream crate after an upstream body edit | Assumption, with supporting evidence; the one gap with no existing tool | Moving the edited function into a small crate still rebuilt the whole test crate; the nightly has no switch for Relink Don't Rebuild |
-| First-run cost of a new binary on macOS | A system setting, not a compiler problem | 0.9 s without the developer tools exemption, 7.5 ms from a terminal that has it |
+| First-run cost of a new binary on macOS | Depends on the launching host; reported separately, not counted as compile time | About 0.9 s when started by the coding agent's host application, a few milliseconds from Terminal; the cause is not established |
 | A new front end that agrees with rustc | Assumption, highest risk | The first review reproduced three counterexamples |
 | 0.2 s from save to result | Target | Today 5 s or more |
 
@@ -648,7 +648,7 @@ Every performance figure in this document is a design target. None has been meas
 - How should the superseded artifacts be evicted when debug info is restored
   for a dependency? Without eviction the variant uses more disk than full debug info.
 - How does the rebuild time of a downstream test crate change when the crate is split into smaller ones? This decides whether the edit cycle needs a new front end or only a different crate layout. When Relink Don't Rebuild becomes available it must be measured first.
-- Can tools that start test processes themselves, such as coding agents, be given the developer tools exemption on macOS?
+- Why does the first run of a new binary cost about 0.9 s under one launching host and milliseconds under another, and can a coding agent avoid it?
 - Does the pool stay clean when the writer is killed in the middle of publishing?
 - Is running four worktrees' programs from one shared build directory a
   supported use of Cargo, and should the wrong-program result be reported upstream?
@@ -691,11 +691,12 @@ change to seeing its result. Three measurements say where to look.
   rebuilding one test crate. Moving the edited function into a small crate of
   its own did not help: the test crate was still rebuilt. Linking is 0.33 s and
   a faster linker was slower. Type checking is 0.16 s.
-- **Starting a new binary is a system setting.** On macOS the first run of a
-  newly linked binary cost 0.9 s before any application code ran. From a
-  terminal with the developer tools exemption it cost 7.5 ms. Processes started
-  by a tool without the exemption still pay it. This is not something a build
-  engine has to solve.
+- **The first run of a new binary depends on who starts it.** On macOS the first
+  run of a newly linked binary cost about 0.9 s when started by the coding
+  agent's host application and a few milliseconds when started from Terminal. A
+  control in one terminal showed no speed-up from the developer tools exemption,
+  and the host application was slow with the exemption on. The cause is not
+  established. This cost is reported separately and is not counted as compile time.
 - **Macro expansion was a property of the project.** Its largest part was one
   1.64 MiB file included 76 times. Embedding it once cut the edit cycle from
   4.96 s to 4.32 s at p50 with the same test results. The compiler's proc-macro
