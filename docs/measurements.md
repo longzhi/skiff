@@ -547,3 +547,5 @@ The [prototype and reproduction commands](external-pool-prototype.md) use a priv
 Eight trials killed the publisher process. On a cold start, a kill halfway through a file write left the public entry absent. With an existing pool, kills during the write, before sealing and immediately before the rename left the old pool visible. A kill immediately after the rename left the new pool visible. Three additional trials released the writer and raced the kill against the rename. Each observation pinned a single generation and verified its manifest and probe contents.
 
 The observer completed 1465 checks across the eight trials. It saw zero partial public snapshots. The next four builds recovered without an operator and printed 40, 41, 42 and 43 after every kill. The experiment did not simulate power loss.
+
+The submitted script also passed a four-tree cold build on project A. One writer built 371 external units. Each of the three readers reported 371 of 371 units Fresh. All four binaries were run after the builds and printed their own values, 40 through 43.
