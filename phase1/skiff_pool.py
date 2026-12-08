@@ -27,7 +27,9 @@ How one invocation goes:
    the worktree. Slower, but always the same result as ordinary Cargo.
 
 Afterwards superseded generations that no reader holds are deleted, and if
---max-bytes is set, idle sub-pools are evicted least-recently-used first.
+--max-bytes is set, idle sub-pools and idle private directories are evicted
+least-recently-used first. Private directories of worktrees that no longer
+exist are always deleted.
 """
 
 import argparse
@@ -398,41 +400,70 @@ def collect(pool):
     return removed
 
 
-def enforce_quota(pools, mine, max_bytes):
-    """Evict idle sub-pools, least recently used first, until under quota."""
+def tree_dir(root, project):
+    return root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
+
+
+def stamp(path):
+    try:
+        return path.stat().st_mtime
+    except FileNotFoundError:
+        return 0
+
+
+def enforce_quota(root, max_bytes):
+    """Delete the private directories of worktrees that no longer exist.
+    Then, until the pool root is under quota, evict what is idle, least
+    recently used first: sub-pools and the private directories of worktrees
+    alike. Everything evicted can be rebuilt. Whatever this invocation uses
+    is locked by it and therefore never idle."""
     evicted = []
-    if not max_bytes:
-        return evicted
-    others = sorted((p for p in pools.iterdir()
-                     if p.is_dir() and p != mine and not p.name.startswith(".")),
-                    key=lambda p: (p / "last-used").stat().st_mtime
-                    if (p / "last-used").exists() else 0)
-    for victim in others:
-        if tree_bytes(pools) <= max_bytes:
-            break
-        with flock(victim / "use.lock", blocking=False) as idle:
+
+    def evict(victim, lock):
+        with flock(victim / lock, blocking=False) as idle:
             if idle:
                 remove_tree(victim)
-                evicted.append(victim.name)
-    if tree_bytes(pools) > max_bytes:
-        log("over quota; the remaining sub-pools are in use")
+                evicted.append(victim.parent.name + "/" + victim.name)
+
+    def entries(kind):
+        parent = root / kind
+        return [p for p in parent.iterdir()
+                if p.is_dir() and not p.name.startswith(".")] if parent.is_dir() else []
+
+    for tree in entries("private"):
+        try:
+            gone = not Path((tree / "project").read_text()).is_dir()
+        except FileNotFoundError:
+            continue  # being set up by another invocation
+        if gone:
+            evict(tree, "build.lock")
+    if not max_bytes:
+        return evicted
+    candidates = ([(stamp(p / "last-used"), p, "use.lock") for p in entries("pools")]
+                  + [(stamp(p / "project"), p, "build.lock") for p in entries("private")])
+    for _, victim, lock in sorted(candidates):
+        if tree_bytes(root) <= max_bytes:
+            break
+        if victim.is_dir():
+            evict(victim, lock)
+    if tree_bytes(root) > max_bytes:
+        log("over quota; everything that remains is in use")
     return evicted
 
 
 @contextmanager
-def use(pool):
-    """Hold the sub-pool against eviction for the whole invocation."""
+def hold(directory, name, shared=False):
+    """Lock a directory that eviction may delete while we wait for it."""
     while True:
-        pool.mkdir(parents=True, exist_ok=True)
-        path = pool / "use.lock"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
         with path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH)
+            fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
             try:
                 same = os.path.samestat(os.fstat(handle.fileno()), path.stat())
             except FileNotFoundError:
                 same = False
-            if same:  # otherwise the sub-pool was evicted while we waited
-                (pool / "last-used").write_text(str(time.time()))
+            if same:  # otherwise it was evicted while we waited
                 yield
                 return
 
@@ -448,9 +479,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
     pool = pools / key_id
-    tree = root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
-    tree.mkdir(parents=True, exist_ok=True)
-    (tree / "project").write_text(str(project))
+    tree = tree_dir(root, project)
     view, target = tree / "views" / key_id, tree / "target"
     names = set(packages.values())
     report = {"pool": key_id, "target": str(target)}
@@ -503,7 +532,9 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
         link = pool / "current"
         return os.readlink(link) if link.is_symlink() else None
 
-    with use(pool), flock(tree / "build.lock"):
+    with hold(pool, "use.lock", shared=True), hold(tree, "build.lock"):
+        (pool / "last-used").write_text(str(time.time()))
+        (tree / "project").write_text(str(project))
         for other in (tree / "views").glob("*"):
             if other.name != key_id and not (pools / other.name).exists():
                 shutil.rmtree(other, ignore_errors=True)
@@ -538,16 +569,15 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
             with flock(pool / "writer.lock", blocking=False) as free:
                 if free:
                     collect(pool)
-            report["evicted"] = enforce_quota(pools, pool, max_bytes)
+            report["evicted"] = enforce_quota(root, max_bytes)
 
 
 def private(root, project, cargo, command):
-    tree = root / "private" / hashlib.sha256(os.fsencode(project)).hexdigest()[:16]
-    tree.mkdir(parents=True, exist_ok=True)
-    (tree / "project").write_text(str(project))
+    tree = tree_dir(root, project)
     env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(tree / "fallback"),
                CARGO_TARGET_DIR=str(tree / "target"))
-    with flock(tree / "build.lock"):
+    with hold(tree, "build.lock"):
+        (tree / "project").write_text(str(project))
         code = subprocess.call([cargo, *(command or ["build"])], env=env, cwd=project)
     return {"role": "private", "code": code, "target": str(tree / "target")}
 
@@ -572,7 +602,7 @@ def main():
                         help="rebuild the sub-pool from nothing")
     parser.add_argument("--max-bytes", type=int,
                         default=int(os.environ.get("SKIFF_POOL_MAX_BYTES", "0")),
-                        help="evict idle sub-pools above this size")
+                        help="evict idle sub-pools and private directories above this size")
     parser.add_argument("--debug-deps", metavar="all|NAME,...",
                         default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
                         help="build these external packages with debug info")

@@ -718,6 +718,61 @@ took 0.608 s with nothing rebuilt.
   and `--debug-deps` gives the named packages full debug info. The fixes have
   been run on Linux only.
 
+## 2026-12-08: the host again, at commit 1e0991f
+
+The same host, toolchain and project A as the previous section, a new pool,
+tool unmodified, single runs. `phase1/acceptance.py` passed 42 of 42, with the
+three debugger checks run in LLDB.
+
+| Step | Wall time | Result |
+| --- | --- | --- |
+| Empty pool, four concurrent builds | 46.554 s | One writer, 371 units; three readers at 371 of 371 |
+| Warm pool, four concurrent builds | 1.149 s | Four readers; external and local units all fresh |
+| Tree 0 runs `test --no-run` | 32.312 s | Writer; 330 of 372 reused |
+| Trees 1 to 3 build again | 0.995 s | Readers; 371 of 371 external and 4 of 4 local units fresh |
+
+The four programs printed 40, 41, 42, 43. No trimming warning and no fallback.
+Pool root 3.711 GiB: 0.807 GiB shared, 2.904 GiB private.
+
+**Paths.** Of 7,302 `.rlib`, `.rmeta` and `.o` files outside the incremental
+caches, none contained a pool path and 3 contained a worktree path. All 3 are
+local test objects whose source builds a path from
+`env!("CARGO_MANIFEST_DIR")`: the program asks for the absolute path, and
+remapping does not and should not change that.
+
+**Debugger.** A control with plain Cargo on the same nightly, in an empty target
+directory, gave the same result as the tool for local code: breakpoint and
+lines correct, variables not readable. The missing local variables come from
+the project's debug level under this toolchain, not from the tool. Started
+outside the worktree, LLDB showed local source after
+`settings set target.source-map "." <worktree>`.
+
+`--debug-deps` for three dependencies: 28.092 s, 320 of 371 units reused from
+the default sub-pool, pool root up by 0.755 GiB. LLDB read the expected value
+at a breakpoint in each of the three. Showing their source needed one mapping
+from the trimmed registry prefix to the registry source directory.
+
+**What the private directories hold**, four trees, APFS exclusive bytes.
+
+| Kind | Size | Share |
+| --- | --- | --- |
+| Incremental caches | 2.089 GiB | 71.95% |
+| Executables and test binaries | 0.812 GiB | 27.95% |
+| Everything else | 0.003 GiB | 0.10% |
+
+Tree 0, which also built the tests, holds 1.139 GiB of incremental cache; the
+others 0.317 GiB each. 0.608 GiB of the incremental figure is 6,187 object
+files that are also hard-linked from outside the cache, so deleting the caches
+alone would free less than the table suggests. Nothing was deleted; the
+recoverable amount is not measured.
+
+### What it shows
+
+- Path trimming and debug info on request work on the host as they did on Linux.
+- **The incremental caches are now the largest single item**: 2.089 GiB of a
+  3.711 GiB pool root, against 0.807 GiB for all shared dependencies. They are
+  per worktree and are not shared by anything in phase 1.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

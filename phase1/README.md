@@ -28,7 +28,7 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 | A reader fails on a unit the pool lacks | The pool is extended: a new generation is seeded with hard links to the existing units, the command adds the missing ones, and `current` switches to it |
 | A different lockfile is an error | It gets its own sub-pool |
 | Old generations are kept for ever | A generation that is neither current nor held by a reader is deleted |
-| No quota | `--max-bytes` evicts idle sub-pools, least recently used first |
+| No quota | `--max-bytes` covers the whole pool root and evicts idle sub-pools and idle private directories, least recently used first. Private directories of deleted worktrees are always removed |
 | Only `cargo build` | `build`, `check`, `test`, `run`, `clippy` |
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
@@ -39,13 +39,13 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 
 Local packages keep the project's debug setting. Paths in debug info are
 relative, so start the debugger in the worktree root, or give it the root
-(`directory` in gdb, `target.source-map` in LLDB). To step into a dependency,
+(`directory` in gdb, `settings set target.source-map "." ROOT` in LLDB). To step into a dependency,
 build with `--debug-deps NAME` first and give the debugger the registry source
 directory.
 
 ## Checked
 
-`acceptance.py` runs 42 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 44 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -55,8 +55,8 @@ neither is installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 42 of 42 |
-| macOS, Cargo 1.102.0-nightly | 33 of 39 at commit 09c060e, stopping at the path check; the two defects behind it are fixed since and not rerun there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 44 of 44 |
+| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the 2 newer checks have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -68,8 +68,6 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 
 - Power loss, and a writer killed while sealing.
 - More than one project sharing a machine-wide pool under a quota.
-- Path trimming on macOS: it was not applied in the one host run so far.
-- Reading variables in LLDB on macOS, in local code and in dependencies.
 - The 12 GiB acceptance figure on the measured workload.
 
 ## Known limits
@@ -77,8 +75,10 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - Dev profile and host platform only. `--release`, `--profile` and `--target`
   go to the private fallback.
 - A cold reader shows Cargo's permission error before the pool is extended.
-- The quota counts the pool only, not the private directories of worktrees.
-  Private directories of deleted worktrees are not cleaned up.
+- A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
+  absolute path. Trimming cannot change it.
+- The incremental caches in the private directories are the largest item on
+  disk and are only limited by the quota.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until
   the quota evicts it.

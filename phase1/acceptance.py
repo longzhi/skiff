@@ -204,9 +204,13 @@ def main():
     check(row["exit"] == 0 and row["role"] == "writer" and len(generations(pool)) == 2,
           "a different lockfile gets its own sub-pool", row)
     row = pool_run(pool, trees[3], "run", extra=["--max-bytes", "1"])
-    check(row["exit"] == 0 and row["evicted"] == [old_pool.name]
+    check(row["exit"] == 0 and "pools/" + old_pool.name in row["evicted"]
           and not old_pool.exists() and len(generations(pool)) == 1,
           "the quota evicts the idle sub-pool, not the one in use", row)
+    left = [p.name for p in (pool / "private").iterdir() if not p.name.startswith(".")]
+    check(len(left) == 1 and sum(e.startswith("private/") for e in row["evicted"]) == 3
+          and Path(row["target"]).parent.name == left[0],
+          "and the private directories of the idle worktrees, not its own", row)
     row = pool_run(pool, trees[0], "run")
     check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43",
           "an evicted sub-pool is rebuilt on demand", row)
@@ -251,6 +255,12 @@ def main():
     row = pool_run(pool, trees[0], "run", extra=["--debug-deps", "nonsense"])
     check(row["exit"] != 0 and "not an external package" in row["stderr"],
           "an unknown package name is refused", row)
+    row = pool_run(pool, trees[3], "run")
+    gone = Path(row["target"]).parent
+    git(root / "source", "worktree", "remove", "--force", str(trees[3]))
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name] and not gone.exists(),
+          "the private directory of a deleted worktree is removed without a quota", row)
     print("all checks passed in " + str(root))
 
 
