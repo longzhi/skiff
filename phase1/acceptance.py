@@ -223,7 +223,7 @@ def main():
               for c in (pool / "private").glob("*/%s/*/incremental" % kind)
               if mine not in c.parents]
     # Incremental caches of idle worktrees go first; ask for one byte more.
-    quota = skiff_pool.tree_bytes(pool) - sum(map(skiff_pool.tree_bytes, caches)) - 1
+    quota = skiff_pool.managed_bytes(pool) - sum(map(skiff_pool.tree_bytes, caches)) - 1
     row = pool_run(pool, trees[0], "run", extra=["--max-bytes", str(quota)])
     left = skiff_pool.read_manifest(pool / "pools" / plain / "current")["units"]
     early = row["evicted"]
@@ -247,6 +247,9 @@ def main():
                                for e in early + row["evicted"]) == 3
           and Path(row["private"]).name == left[0],
           "and the private directories of the idle worktrees, not its own", row)
+    programs = [(tree / "target" / "debug" / "fixture-app").exists() for tree in trees]
+    check(programs == [False, False, False, True] and not (trees[0] / "target").exists(),
+          "and their target directories, which the quota counts too", programs)
     row = pool_run(pool, trees[0], "run", extra=["--max-bytes", "1"])
     check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43"
           and row["pool"] == plain and "pools/" + other.name in row["evicted"],
@@ -315,7 +318,7 @@ def main():
     row = pool_run(pool, trees[0], "run")
     check(caches(idle) and caches(row) and row["evicted"] == [],
           "incremental caches are left alone without a quota or an age limit", row)
-    quota = skiff_pool.tree_bytes(pool) - 1
+    quota = skiff_pool.managed_bytes(pool) - 1
     row = pool_run(pool, trees[0], "run", extra=["--max-bytes", str(quota)])
     check(row["evicted"] == [entry] and not caches(idle) and caches(row)
           and (Path(idle["target"]) / "debug" / "fixture-app").exists(),

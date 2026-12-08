@@ -66,7 +66,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 65 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 66 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -77,8 +77,8 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 65 of 65 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 54 of 54 at commit e294ffd; one pool per repository as the default, eviction by unit, the forwarder and the debugger files have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 66 of 66 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 54 of 54 at commit e294ffd; one pool per repository as the default, eviction by unit, the forwarder, the debugger files and the quota over target directories have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -102,9 +102,10 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - A worktree whose incremental cache was deleted rebuilds nothing until its
   next edit; that build is then slower once (10.6 s against 3.7 s on one
   project). Caches are deleted only for worktrees no invocation is using.
-- Finished programs stay where plain Cargo puts them, normally `./target`,
-  so the quota does not cover them. Only intermediate files are in the
-  worktree's private directory.
+- Finished programs stay where plain Cargo puts them, normally `./target`.
+  The quota counts those directories, and evicting an idle worktree deletes
+  its target directory as `cargo clean` would. A directory without Cargo's
+  `CACHEDIR.TAG` is never deleted.
 - A Cargo started by the tests or the program of a pooled build is the real
   one and builds as plain Cargo would.
 - The generated debugger files map the standard library only if its source

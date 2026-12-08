@@ -107,18 +107,38 @@ def remove_tree(path):
     shutil.rmtree(trash, ignore_errors=True)
 
 
-def tree_bytes(root):
+def tree_bytes(*roots):
     seen, total = set(), 0
-    for directory, _, files in os.walk(root):
-        for name in files:
-            try:
-                st = os.lstat(os.path.join(directory, name))
-            except FileNotFoundError:
-                continue
-            if st.st_ino not in seen:
-                seen.add(st.st_ino)
-                total += st.st_blocks * 512
+    for root in roots:
+        for directory, _, files in os.walk(root):
+            for name in files:
+                try:
+                    st = os.lstat(os.path.join(directory, name))
+                except FileNotFoundError:
+                    continue
+                if (st.st_dev, st.st_ino) not in seen:
+                    seen.add((st.st_dev, st.st_ino))
+                    total += st.st_blocks * 512
     return total
+
+
+def artifacts(tree):
+    """The target directory a worktree's finished programs are in, if this
+    tool has built there and Cargo marked the directory as its own."""
+    try:
+        target = Path((tree / "artifacts").read_text())
+    except FileNotFoundError:
+        return None
+    return target if (target / "CACHEDIR.TAG").is_file() else None
+
+
+def managed_bytes(root):
+    """What the quota counts: the pool root and the target directories of
+    the worktrees built through it. Cargo hard-links finished programs from
+    the build directory, so the two overlap and are counted together."""
+    private = root / "private"
+    targets = [artifacts(tree) for tree in private.iterdir()] if private.is_dir() else []
+    return tree_bytes(root, *filter(None, targets))
 
 
 # ---------------------------------------------------------------- inputs
@@ -569,7 +589,8 @@ def stamp(path):
 def enforce_quota(root, max_bytes, idle_days=None, since=0):
     """Delete the private directories of worktrees that no longer exist, and
     the incremental caches of worktrees idle for more than idle_days.
-    Then, until the pool root is under quota, evict what is idle, least
+    Then, until the pool root and the target directories of the worktrees
+    built through it are under quota together, evict what is idle, least
     recently used first, in two rounds: the incremental caches of worktrees,
     which cost nothing until that worktree's next edit, and then single
     units of pools and whole private directories alike. Everything evicted
@@ -602,7 +623,12 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
 
     def strip(tree):
         """Empty a private directory but keep the links of its views: units
-        this worktree compiled are found through them (see repair_views)."""
+        this worktree compiled are found through them (see repair_views).
+        The worktree's target directory goes too, as `cargo clean` would
+        delete it."""
+        target = artifacts(tree)
+        if target:
+            shutil.rmtree(target, ignore_errors=True)
         for child in tree.iterdir():
             if child.name != "views":
                 discard(child)
@@ -649,7 +675,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
                 drop_incremental(tree)
     if max_bytes:
         for tree in trees:
-            if tree_bytes(root) <= max_bytes:
+            if managed_bytes(root) <= max_bytes:
                 break
             drop_incremental(tree)
         candidates = [(stamp(p / "project"), str(p), p, None) for p in trees]
@@ -668,7 +694,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
                 used = stamp(pool / "used" / unit.replace("/", "@"))
                 if used < since:
                     candidates.append((used, unit, pool, unit))
-        need, drops = tree_bytes(root) - max_bytes, {}
+        need, drops = managed_bytes(root) - max_bytes, {}
         last = None
         for used, _, victim, unit in sorted(candidates):
             if need <= 0 and not (unit and used == last):
@@ -676,7 +702,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
             if unit is None:
                 if victim.is_dir():
                     evict(victim, "build.lock")
-                    need = tree_bytes(root) - max_bytes - sum(sizes.values())
+                    need = managed_bytes(root) - max_bytes - sum(sizes.values())
             else:
                 # An estimate: the bytes come back once the generation that
                 # holds the unit is deleted.
@@ -691,7 +717,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
                     continue
                 shrink(pool, drop)
                 evicted.append("pools/" + pool.name + ("/units" if pool.exists() else ""))
-        if tree_bytes(root) > max_bytes:
+        if managed_bytes(root) > max_bytes:
             log("over quota; everything that remains is in use")
     sweep()
     return evicted
@@ -792,6 +818,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
         os.utime(tree / "build.lock")
         started = stamp(tree / "build.lock")
         (tree / "project").write_text(str(workspace))
+        (tree / "artifacts").write_text(str(target))
         report["debugger"] = str(debugger_files(tree, workspace, compiler))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
@@ -837,8 +864,12 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
 def private(root, project, workspace, cargo, command):
     tree = tree_dir(root, workspace)
     command = list(command or ["build"])
+    found = subprocess.run([cargo, "metadata", "--no-deps", "--format-version=1"],
+                           cwd=project, capture_output=True, text=True)
     with hold(tree, "build.lock"):
         (tree / "project").write_text(str(workspace))
+        if found.returncode == 0:
+            (tree / "artifacts").write_text(json.loads(found.stdout)["target_directory"])
         if any(arg.startswith(("--target-dir", "--manifest-path")) for arg in command):
             code = subprocess.call([cargo, *command], cwd=project)  # as asked
         else:
