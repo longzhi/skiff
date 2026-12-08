@@ -1,0 +1,128 @@
+{
+  "cold": [
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 40,
+      "actual": 40
+    },
+    {
+      "external": 2,
+      "fresh": 0,
+      "role": "writer",
+      "external_rustc": 2,
+      "private_rustc": 2,
+      "fresh_fraction": 0.0,
+      "expected": 41,
+      "actual": 41
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 42,
+      "actual": 42
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 43,
+      "actual": 43
+    }
+  ],
+  "hot": [
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 40,
+      "actual": 40
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 41,
+      "actual": 41
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 42,
+      "actual": 42
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 43,
+      "actual": 43
+    }
+  ],
+  "reverse": [
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 43,
+      "actual": 43
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 42,
+      "actual": 42
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 41,
+      "actual": 41
+    },
+    {
+      "external": 2,
+      "fresh": 2,
+      "role": "reader",
+      "external_rustc": 0,
+      "private_rustc": 2,
+      "fresh_fraction": 1.0,
+      "expected": 40,
+      "actual": 40
+    }
+  ]
+}
