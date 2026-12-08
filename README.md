@@ -50,16 +50,23 @@ itself as the referee for correctness.
 One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
 189.48 GiB of build output.
 
-- 82.7% of dependency records in one repository also appear in another
-  repository's lockfile.
-- Byte-identical files duplicated across build directories add up to 27.34 GiB,
-  14.4% of the output. 72% of that is between build directories of the same
-  repository. Only 0.69 GiB is confirmed to be between different repositories.
+- **Most dependency compilations were repeats.** The machine held 21,877 copies
+  of dependency artifacts for 9,051 distinct build units. 58.6% of the copies
+  duplicate a build unit that already exists elsewhere on the machine.
+- **Sharing addresses about a third of the disk at most.** Dependency libraries
+  are 36% of the output. One copy per build unit would save 19% of all build
+  output. One copy per package, an upper bound, would save 32%.
+- **More than half of the disk derives from the workspaces' own code**:
+  incremental caches, executables and test binaries, and loose object files.
+  Sharing identical files does not touch it.
+- **The same version is usually not the same build.** 82.7% of dependency
+  records also appear in another repository's lockfile, yet one package version
+  exists as 5.79 build units on average.
 
-Sharing identical artifacts is worth doing and is modest on its own. The gap
-between "same version in the lockfile" and "same bytes on disk" is what
-function-level sharing is meant to close, and that is not yet measured. Details
-and caveats are in [docs/measurements.md](docs/measurements.md).
+Sharing is worth doing, mostly for the compile time it saves, and it is not
+enough for the disk goal on its own. The size of the disk reduction is therefore
+not set as a target yet. Details and caveats are in
+[docs/measurements.md](docs/measurements.md).
 
 ## What is in this repository
 

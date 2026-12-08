@@ -18,7 +18,7 @@ the project and its dependencies.
 | Many | Develop and build many projects on one machine at the same time | Adding a project or a worktree costs only the code that is unique to it |
 | Fast | Time from saving a change to seeing its result | After editing a leaf function, 0.2 s from save to the first output of the new value (p50) |
 | Good | Simple architecture, correct results, usable without configuration | Accepts and rejects the same programs as rustc, with the same test results; existing projects need no changes |
-| Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory; disk use an order of magnitude below today's |
+| Frugal | Low memory, disk and CPU use | Machine-wide hard limits for disk and memory. The size of the disk reduction is not set yet; it waits for the measurements listed in [measurements.md](measurements.md). |
 
 ### Problems today
 
@@ -566,7 +566,8 @@ Every performance figure in this document is a design target. None has been meas
 | First build | At least one full semantic check of every referenced crate, once per machine and configuration. C dependencies must be compiled the first time. |
 | Type checking | A single function is not checked faster than by rustc, since the solver is the same. The gain is checking fewer functions. |
 | Release builds | Optimisation is still done by LLVM. The gain on a first build is limited. |
-| Disk saved by sharing alone | On the one machine measured, byte-identical files duplicated across build directories were 14.4% of the build output. The order-of-magnitude disk target depends mostly on the other mechanisms: no debug info on disk, no statically linked copy per test, no separate incremental cache. |
+| Disk saved by sharing alone | On the one machine measured, one copy per dependency build unit would save 19% of the build output, and one copy per package, an upper bound, 32%. More than half of the output derives from the workspaces' own code and is not touched by sharing. Any larger reduction depends on the other mechanisms: debug info on demand, evictable executables, and the store replacing incremental caches and loose object files. None of those is measured. |
+| CPU saved by sharing | On the same machine, 58.6% of the dependency artifacts on disk were extra copies of an existing build unit. Sharing with single flight avoids those compilations. |
 
 ### Risks
 
@@ -582,13 +583,17 @@ Every performance figure in this document is a design target. None has been meas
 
 ### Open questions
 
-- How much does function granularity add to cross-project sharing? On the one
-  machine measured, 82.7% of dependency records also appeared in another
-  repository's lockfile, while byte-identical artifacts confirmed between
-  different repositories were 0.69 GiB out of 189 GiB. The gap is what
-  function-level sharing is meant to close, and how much of it can be closed is
-  unknown until phase 2. A cheaper estimate may be possible earlier by comparing
-  the functions of one crate version built under different feature sets.
+- How much does function granularity add to sharing? On the one machine
+  measured, a package version existed as 5.79 build units on average, and
+  keeping one copy per package instead of one per build unit would save a
+  further 23.57 GiB, 12% of the output. That is an upper bound. The part caused
+  by other toolchains and profiles cannot be recovered. Section 5 of
+  `tools/skiff_scan.py` splits the gap by cause.
+- How much of the disk is debug info? This decides what "debug info on demand"
+  is worth and has not been measured.
+- Should the phase 1 store be keyed by build-unit identity or by content? On the
+  machine measured, 16 GiB of dependency artifacts had the same build-unit name
+  and different bytes. The cause is not yet verified.
 - Which targets can safely share a dynamic image? The rule is not yet defined.
   Where it is off, each test binary still takes its own disk space.
 - What is a sensible default memory budget? This needs measurement on large projects.
@@ -623,12 +628,19 @@ is not passed, work stops for a reassessment instead of continuing.
 
 ### Measuring phase 0
 
-Phase 0 answers two questions with two read-only measurements.
+Phase 0 answers four questions with read-only measurements. The first has been
+answered for one machine; see [measurements.md](measurements.md).
 
 - **How much duplication is on this machine?** `tools/skiff_scan.py` walks the
   existing projects and reports how many copies of each dependency are on disk,
   how many of them are the same build unit, and whether the duplication is
   between worktrees of one repository or between repositories.
+- **Why do packages have several build units?** Section 5 of the same script
+  attributes the extra units to another toolchain, platform, profile, feature
+  set, compiler flags, or upstream-only differences.
+- **How much of the disk is debug info?** Build one large project with and
+  without debug info into separate directories and compare the sizes. The
+  commands are in [measurements.md](measurements.md).
 - **How much does skipping machine code save?** On the largest real project, run
   the two lines below and compare the time and the size of `target`.
 
@@ -637,7 +649,7 @@ cargo clean && time cargo check --all-targets && du -sh target
 cargo clean && time cargo test --no-run && du -sh target
 ```
 
-Both give an upper bound on the potential. Neither can verify the 0.2 s target.
+These give upper bounds on the potential. None of them can verify the 0.2 s target.
 
 ### Measuring the 0.2 s target
 
