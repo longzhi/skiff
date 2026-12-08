@@ -27,8 +27,9 @@ How one invocation goes:
    the worktree. Slower, but always the same result as ordinary Cargo.
 
 Afterwards superseded generations that no reader holds are deleted, and if
---max-bytes is set, idle sub-pools and idle private directories are evicted
-least-recently-used first. Private directories of worktrees that no longer
+--max-bytes is set, idle worktrees first lose their incremental caches and
+then idle sub-pools and idle private directories are evicted, least recently
+used first. --incremental-idle-days deletes those caches by age instead. Private directories of worktrees that no longer
 exist are always deleted.
 """
 
@@ -411,13 +412,24 @@ def stamp(path):
         return 0
 
 
-def enforce_quota(root, max_bytes):
-    """Delete the private directories of worktrees that no longer exist.
+def enforce_quota(root, max_bytes, idle_days=None):
+    """Delete the private directories of worktrees that no longer exist, and
+    the incremental caches of worktrees idle for more than idle_days.
     Then, until the pool root is under quota, evict what is idle, least
-    recently used first: sub-pools and the private directories of worktrees
-    alike. Everything evicted can be rebuilt. Whatever this invocation uses
-    is locked by it and therefore never idle."""
+    recently used first, in two rounds: the incremental caches of worktrees,
+    which cost nothing until that worktree's next edit, and then whole
+    sub-pools and private directories alike. Everything evicted can be
+    rebuilt. Whatever this invocation uses is locked by it and never idle."""
     evicted = []
+
+    def drop_incremental(tree):
+        with flock(tree / "build.lock", blocking=False) as idle:
+            caches = [*tree.glob("views/*/*/incremental"),
+                      *tree.glob("fallback/*/incremental")] if idle else []
+            for cache in caches:
+                remove_tree(cache)
+            if caches:
+                evicted.append("private/" + tree.name + "/incremental")
 
     def evict(victim, lock):
         with flock(victim / lock, blocking=False) as idle:
@@ -437,8 +449,17 @@ def enforce_quota(root, max_bytes):
             continue  # being set up by another invocation
         if gone:
             evict(tree, "build.lock")
+    trees = sorted(entries("private"), key=lambda p: stamp(p / "project"))
+    if idle_days is not None:
+        for tree in trees:
+            if time.time() - stamp(tree / "project") > idle_days * 86400:
+                drop_incremental(tree)
     if not max_bytes:
         return evicted
+    for tree in trees:
+        if tree_bytes(root) <= max_bytes:
+            return evicted
+        drop_incremental(tree)
     candidates = ([(stamp(p / "last-used"), p, "use.lock") for p in entries("pools")]
                   + [(stamp(p / "project"), p, "build.lock") for p in entries("private")])
     for _, victim, lock in sorted(candidates):
@@ -470,7 +491,7 @@ def hold(directory, name, shared=False):
 
 # -------------------------------------------------------------------- main
 
-def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
+def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps, idle_days):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
@@ -569,7 +590,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
             with flock(pool / "writer.lock", blocking=False) as free:
                 if free:
                     collect(pool)
-            report["evicted"] = enforce_quota(root, max_bytes)
+            report["evicted"] = enforce_quota(root, max_bytes, idle_days)
 
 
 def private(root, project, cargo, command):
@@ -582,11 +603,13 @@ def private(root, project, cargo, command):
     return {"role": "private", "code": code, "target": str(tree / "target")}
 
 
-def run(root, project, command, refresh=False, max_bytes=0, debug_deps=""):
+def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
+        idle_days=None):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
     try:
-        return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps)
+        return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps,
+                      idle_days)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
         return dict(private(root, project, cargo, command), reason=str(reason))
@@ -603,6 +626,11 @@ def main():
     parser.add_argument("--max-bytes", type=int,
                         default=int(os.environ.get("SKIFF_POOL_MAX_BYTES", "0")),
                         help="evict idle sub-pools and private directories above this size")
+    idle = os.environ.get("SKIFF_POOL_INCREMENTAL_IDLE_DAYS")
+    parser.add_argument("--incremental-idle-days", type=float, metavar="DAYS",
+                        default=float(idle) if idle else None,
+                        help="delete the incremental caches of worktrees "
+                             "not built for this long")
     parser.add_argument("--debug-deps", metavar="all|NAME,...",
                         default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
                         help="build these external packages with debug info")
@@ -611,7 +639,7 @@ def main():
     cut = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
     report = run(args.pool, args.project, command, args.refresh, args.max_bytes,
-                 args.debug_deps)
+                 args.debug_deps, args.incremental_idle_days)
     if args.report:
         args.report.write_text(json.dumps(report, sort_keys=True))
     log(" ".join(k + "=" + str(report[k]) for k in

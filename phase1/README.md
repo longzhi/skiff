@@ -5,7 +5,7 @@ come from a shared, read-only pool. Local packages are built in a directory
 private to the worktree.
 
 ```
-python3 phase1/skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--debug-deps all|NAME,...] [--report FILE] -- test
+python3 phase1/skiff_pool.py POOL PROJECT [--max-bytes N] [--incremental-idle-days DAYS] [--refresh] [--debug-deps all|NAME,...] [--report FILE] -- test
 ```
 
 It grew out of `prototype/external-pool/`, which stays as the measured baseline.
@@ -28,7 +28,7 @@ gets its own sub-pool. Sharing across repositories is a planned follow-up; see
 | A reader fails on a unit the pool lacks | The pool is extended: a new generation is seeded with hard links to the existing units, the command adds the missing ones, and `current` switches to it |
 | A different lockfile is an error | It gets its own sub-pool |
 | Old generations are kept for ever | A generation that is neither current nor held by a reader is deleted |
-| No quota | `--max-bytes` covers the whole pool root and evicts idle sub-pools and idle private directories, least recently used first. Private directories of deleted worktrees are always removed |
+| No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then idle sub-pools and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. Private directories of deleted worktrees are always removed |
 | Only `cargo build` | `build`, `check`, `test`, `run`, `clippy` |
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
@@ -45,7 +45,7 @@ directory.
 
 ## Checked
 
-`acceptance.py` runs 44 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 49 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -55,8 +55,8 @@ neither is installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 44 of 44 |
-| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the 2 newer checks have not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 49 of 49 |
+| macOS, Cargo 1.102.0-nightly | 42 of 42 at commit 1e0991f; the 7 newer checks have not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -77,8 +77,9 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - A cold reader shows Cargo's permission error before the pool is extended.
 - A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
   absolute path. Trimming cannot change it.
-- The incremental caches in the private directories are the largest item on
-  disk and are only limited by the quota.
+- A worktree whose incremental cache was deleted rebuilds nothing until its
+  next edit; that build is then slower once (10.6 s against 3.7 s on one
+  project). Caches are deleted only for worktrees no invocation is using.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until
   the quota evicts it.

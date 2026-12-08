@@ -14,6 +14,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import skiff_pool  # noqa: E402
+
 TOOL = Path(__file__).resolve().with_name("skiff_pool.py")
 CARGO = os.environ.get("CARGO", "cargo")
 PACKAGE = '[package]\nname="%s"\nversion="0.1.0"\nedition="2021"\n'
@@ -208,7 +211,7 @@ def main():
           and not old_pool.exists() and len(generations(pool)) == 1,
           "the quota evicts the idle sub-pool, not the one in use", row)
     left = [p.name for p in (pool / "private").iterdir() if not p.name.startswith(".")]
-    check(len(left) == 1 and sum(e.startswith("private/") for e in row["evicted"]) == 3
+    check(len(left) == 1 and sum(e.startswith("private/") and e.count("/") == 1 for e in row["evicted"]) == 3
           and Path(row["target"]).parent.name == left[0],
           "and the private directories of the idle worktrees, not its own", row)
     row = pool_run(pool, trees[0], "run")
@@ -261,6 +264,32 @@ def main():
     row = pool_run(pool, trees[0], "run")
     check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name] and not gone.exists(),
           "the private directory of a deleted worktree is removed without a quota", row)
+
+    def caches(row):
+        return list(Path(row["target"]).parent.glob("views/*/*/incremental"))
+
+    offset(trees[1], 1)
+    idle = pool_run(pool, trees[1], "run")
+    entry = "private/%s/incremental" % Path(idle["target"]).parent.name
+    row = pool_run(pool, trees[0], "run")
+    check(caches(idle) and caches(row) and row["evicted"] == [],
+          "incremental caches are left alone without a quota or an age limit", row)
+    quota = skiff_pool.tree_bytes(pool) - 1
+    row = pool_run(pool, trees[0], "run", extra=["--max-bytes", str(quota)])
+    check(row["evicted"] == [entry] and not caches(idle) and caches(row)
+          and (Path(idle["target"]) / "debug" / "fixture-app").exists(),
+          "a quota first takes the incremental cache of an idle worktree, nothing else", row)
+    idle = pool_run(pool, trees[1], "run")
+    check(idle["stdout"].strip() == "41" and idle["role"] == "reader"
+          and idle["local"] == idle["local_fresh"],
+          "that worktree then rebuilds nothing while its source is unchanged", idle)
+    offset(trees[1], 5)
+    idle = pool_run(pool, trees[1], "run")
+    check(idle["stdout"].strip() == "45" and caches(idle),
+          "and its next edit builds correctly and brings the cache back", idle)
+    row = pool_run(pool, trees[0], "run", extra=["--incremental-idle-days", "0.0000001"])
+    check(row["evicted"] == [entry] and not caches(idle) and caches(row),
+          "an age limit takes the incremental cache of an idle worktree too", row)
     print("all checks passed in " + str(root))
 
 
