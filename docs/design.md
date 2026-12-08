@@ -54,8 +54,8 @@ in [measurements.md](measurements.md).
 | Global scheduler | Premise not confirmed | Two concurrent builds used 7.87 of 24 cores |
 | Function-level sharing of dependencies, for disk | Small | Candidate artifacts were 5.78 GiB |
 | Caching type checking per function | Not where the time is | Type checking took 0.16 s of a 5.6 s edit cycle |
-| Not rebuilding a downstream crate after an upstream body edit | Assumption, with supporting evidence | Moving the edited function into a small crate still rebuilt the whole test crate |
-| No new binary per edit | Assumption, with supporting evidence | The first run of a newly linked binary cost 0.9 s on macOS; a minimal test cost 0.34 s |
+| Not rebuilding a downstream crate after an upstream body edit | Assumption, with supporting evidence; the one gap with no existing tool | Moving the edited function into a small crate still rebuilt the whole test crate; the nightly has no switch for Relink Don't Rebuild |
+| First-run cost of a new binary on macOS | A system setting, not a compiler problem | 0.9 s without the developer tools exemption, 7.5 ms from a terminal that has it |
 | A new front end that agrees with rustc | Assumption, highest risk | The first review reproduced three counterexamples |
 | 0.2 s from save to result | Target | Today 5 s or more |
 
@@ -156,9 +156,11 @@ is a later assumption.
    involved, and the superseded set is evicted.
 
 Cargo has no public setting that separates the build directory for local and
-external packages, so phase 1 provides that separation itself. Not yet verified:
-several builds missing the same unit in a cold pool at the same time, and how
-that unit is built once and published atomically.
+external packages, so phase 1 provides that separation itself. A cold pool was measured too: one writer builds the pool and publishes it
+atomically while the other trees wait and then read concurrently. Four worktrees
+starting from an empty pool finished in 54.8 s, every external unit was compiled
+once, each tree printed its own value, and no half-written entry was observed.
+Not yet tested: a writer that crashes mid-publish.
 
 ### Assumption: a purpose-built content-addressed store
 
@@ -645,9 +647,9 @@ Every performance figure in this document is a design target. None has been meas
   and on the workspace's own code, and neither has been measured.
 - How should the superseded artifacts be evicted when debug info is restored
   for a dependency? Without eviction the variant uses more disk than full debug info.
-- Does the official Relink Don't Rebuild work avoid rebuilding a downstream crate after an upstream body edit? If it does, that part should be used, not rebuilt.
-- Can the first-run cost of a new binary on macOS be removed, for example with the developer tools exemption, or avoided by loading changes into a resident process?
-- When several builds miss the same unit in a cold pool at once, how is it built once and published atomically?
+- How does the rebuild time of a downstream test crate change when the crate is split into smaller ones? This decides whether the edit cycle needs a new front end or only a different crate layout. When Relink Don't Rebuild becomes available it must be measured first.
+- Can tools that start test processes themselves, such as coding agents, be given the developer tools exemption on macOS?
+- Does the pool stay clean when the writer is killed in the middle of publishing?
 - Is running four worktrees' programs from one shared build directory a
   supported use of Cargo, and should the wrong-program result be reported upstream?
 - Which targets can safely share a dynamic image? The rule is not yet defined.
@@ -689,18 +691,23 @@ change to seeing its result. Three measurements say where to look.
   rebuilding one test crate. Moving the edited function into a small crate of
   its own did not help: the test crate was still rebuilt. Linking is 0.33 s and
   a faster linker was slower. Type checking is 0.16 s.
-- **A new binary is expensive to start.** On macOS the first run of a newly
-  linked binary cost 0.9 s before any application code ran, and 5 ms on the
-  second run. A minimal test cost 0.34 s. While every edit produces a new binary
-  to start, 0.2 s is out of reach on that machine.
+- **Starting a new binary is a system setting.** On macOS the first run of a
+  newly linked binary cost 0.9 s before any application code ran. From a
+  terminal with the developer tools exemption it cost 7.5 ms. Processes started
+  by a tool without the exemption still pay it. This is not something a build
+  engine has to solve.
 - **Macro expansion was a property of the project.** Its largest part was one
-  1.64 MiB file included 76 times. The compiler's proc-macro cache recovered
-  0.1 s. It is not a general lever.
+  1.64 MiB file included 76 times. Embedding it once cut the edit cycle from
+  4.96 s to 4.32 s at p50 with the same test results. The compiler's proc-macro
+  cache recovered 0.1 s. It is not a general lever.
 
-The later phases therefore have to avoid rebuilding a downstream crate after an
-edit that does not change what it sees, and avoid starting a new binary per
-edit. Whether the official Relink Don't Rebuild work already delivers the first
-must be measured before Skiff builds it.
+The later phases therefore have one target: not rebuilding a downstream crate
+after an edit that does not change what it sees. The official Relink Don't
+Rebuild work aims at the same thing, and its switch was not available on the
+nightly measured, so no existing tool covers it today. Before anything is built,
+one cheap experiment comes first: split the large test crate and see how the
+rebuild time changes. If smaller crates are fast enough, a new compiler front
+end may not be needed for this.
 
 ### Measuring phase 0
 

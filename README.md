@@ -76,7 +76,7 @@ One developer machine was scanned on 2026-12-08: 53 Cargo build directories,
   Four worktrees with different edits all built successfully and then ran one
   another's program. Only external dependencies are safe to share this way.
 - **An edit takes more than 5 s to show its result today.** Linking is 6% of it.
-  Most of it is the compiler rebuilding one whole downstream crate, plus 0.9 s that macOS spends on the first run of a newly linked binary.
+  Most of it is the compiler rebuilding one whole downstream crate, plus 0.9 s that macOS spends on the first run of a newly linked binary. The second part disappears from a terminal with the developer tools exemption; the first has no existing fix.
 
 Phase 1 therefore shares external dependencies from one read-only pool instead of writing its own store. The design says which parts are measured and which are assumed. It is accepted when it removes at least 12 GiB from this workload
 with debugging intact. Details and caveats are in [docs/measurements.md](docs/measurements.md).
