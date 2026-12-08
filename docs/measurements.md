@@ -378,6 +378,72 @@ slower. Removing linking entirely would leave about 5.3 s. The time is in the
 compiler, where macro expansion is the largest single item and type checking is
 small, and in 0.94 s between starting the test and reading its output.
 
+## 2026-12-08: macro expansion, start-up cost, and sharing only dependencies
+
+The same host, project A, the same commit and leaf function.
+
+### How much macro expansion can be skipped
+
+rustc 1.102.0-nightly has `-Zcache-proc-macros=yes`. It caches derive proc
+macros only, depends on incremental compilation, and does not check that a macro
+is pure. 20 runs per configuration after warm-up.
+
+| Configuration | End to end, p50 | End to end, p95 | Macro expansion |
+| --- | --- | --- | --- |
+| Original location, cache off | 4.954 s | 5.012 s | 1.09 s |
+| Original location, cache on | 4.839 s | 5.065 s | 0.96 s |
+| Function moved into a small crate without macros, cache off | 4.893 s | 5.000 s | 1.09 s |
+
+The cache saved about 0.13 s of expansion and 0.115 s end to end at p50. Moving
+the function did not help: the original test crate was still rebuilt.
+
+Of the 1.45 s of expansion seen earlier on stable 1.98.0, the largest located
+part was the built-in `include_str!`: 46.5% of the samples, most of them in
+string escaping. The source includes one 1.64 MiB file in 76 places. Embedding
+it once reduced the median expansion from 1.387 s to 0.839 s. The end-to-end
+effect of that change has not been verified. Proc-macro entry points together
+took about 0.22 s, 15% of the expansion.
+
+**What it shows.** Macro expansion was largely a property of this project. The
+general finding is that a downstream crate is rebuilt whole after an upstream
+body edit.
+
+### Where 0.94 s of test start-up go
+
+Eight freshly linked binaries per group, each run twice in a row, timed from
+exec to the test's output.
+
+| Program | First run, p50 / p95 | Second run of the same file, p50 / p95 |
+| --- | --- | --- |
+| Project A, 699 tests kept | 896.8 / 954.3 ms | 5.18 / 5.98 ms |
+| Minimal test printing one line | 340.7 / 387.0 ms | 2.47 / 2.86 ms |
+
+With a suspended start, 922 ms of project A's first run passed between releasing
+the process and its first constructor. Everything after that took under 2 ms.
+The probes used could not split the 0.9 s between signature checks, paging and
+the loader.
+
+**What it shows.** The cost is the first execution of a new binary, before any
+application code runs. "First output of a newly linked binary" and "output of
+the same binary again" differ by about 0.89 s on this machine and have to be
+reported separately.
+
+### Sharing only external dependencies
+
+Neither Cargo's documentation nor the nightly's `-Z help` offers a public
+setting that separates the build directory for local and external packages. Two
+prototypes were built on the host.
+
+| Prototype | Result |
+| --- | --- |
+| A. One shared build directory, external units in a common directory, local units and incremental state mapped to a private directory per tree, a write lock held while mapping and running Cargo | The four trees printed 40, 41, 42, 43, and 43, 42, 41, 40 after the values were reversed. 1,484 of 1,484 hits in both rounds. Writes are serialised. |
+| B. A private build directory view per tree over one warm, read-only pool of external dependencies, no outer lock | Four trees built at the same time in 7.094 s. All succeeded and printed 40, 41, 42, 43. 371 of 371 hits per tree. The 6,038 pool entries were unchanged in size, permissions and modification time. |
+
+**What it shows.** External units can be shared while local build state stays
+isolated, and four concurrent trees each get their own correct result. What was
+verified is concurrent reading of a warm pool. Several writers missing the same
+unit in a cold pool has not been verified.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
