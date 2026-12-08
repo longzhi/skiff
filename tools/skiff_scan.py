@@ -16,6 +16,9 @@ It answers four questions:
     3. Is the duplication between worktrees of one repository, or between
        different repositories?
     4. How many dependencies do the Cargo.lock files have in common?
+    5. Why does one package version exist as several build units: another
+       toolchain, another profile, another feature set, or only different
+       upstream dependencies?
 """
 import argparse
 import hashlib
@@ -42,6 +45,20 @@ REGISTRY_RE = re.compile(
 )
 GIT_RE = re.compile(r"[\\/]git[\\/]checkouts[\\/](?P<repo>[^\\/]+)[\\/](?P<rev>[^\\/\s]+)[\\/]")
 BUILD_DIR_RE = re.compile(r"^.+-[0-9a-f]{16}$")
+FP_DIR_RE = re.compile(r"^.+-(?P<hash>[0-9a-f]{16})$")
+
+# Section 5 peels the differences between build units of one package in this
+# order. A unit is attributed to the first level at which it differs, so the
+# rows that function-level sharing could help with are counted conservatively.
+CAUSE_LEVELS = [
+    ("another toolchain version", lambda fp: (fp.get("rustc"),)),
+    ("another target platform or crate kind", lambda fp: (fp.get("compile_kind"), fp.get("target"))),
+    ("another profile (optimisation, debug settings)", lambda fp: (fp.get("profile"),)),
+    ("another feature set", lambda fp: (fp.get("features"),)),
+    ("other compiler flags or configuration",
+     lambda fp: (json.dumps(fp.get("rustflags"), sort_keys=True), fp.get("config"))),
+]
+CAUSE_REST = "only upstream dependencies differ"
 
 LIB_EXTS = {".rlib", ".rmeta", ".a", ".lib"}
 DYLIB_EXTS = {".so", ".dylib", ".dll"}
@@ -185,6 +202,7 @@ class Scan:
         self.target_bytes = {}                               # target dir -> bytes on disk
         self.units = defaultdict(lambda: defaultdict(int))   # (name, hash) -> {target index: bytes}
         self.dfile = {}                                      # (name, hash) -> path of its .d file
+        self.fpfile = {}                                     # unit hash -> path of its library fingerprint
         self.exe_count = 0
         self.exe_bytes = 0
         self.files_for_hash = []                             # (path, size, build unit)
@@ -235,6 +253,12 @@ class Scan:
                         self.exe_count += 1
                         self.exe_bytes += phys
                 if cat in (CAT_INCR, CAT_BUILD, CAT_DOC, CAT_DEBUG):
+                    continue
+                if ".fingerprint" in relparts:
+                    if name.startswith("lib-") and name.endswith(".json") and len(relparts) >= 2:
+                        fm = FP_DIR_RE.match(relparts[-2])
+                        if fm:
+                            self.fpfile.setdefault(fm.group("hash"), e.path)
                     continue
                 m = UNIT_RE.match(name)
                 if not m:
@@ -293,6 +317,7 @@ def parse_lock(path):
 def analyze_units(scan, target_group):
     """Summarise duplication per build unit. Registry and git dependencies only; local packages are listed apart."""
     origins = {}
+    unit_pkg = {}
     dep = {"copies": 0, "units": 0, "bytes": 0, "after_unit_share": 0,
            "within_repo_waste": 0, "cross_repo_waste": 0}
     local = {"copies": 0, "units": 0, "bytes": 0}
@@ -324,6 +349,7 @@ def analyze_units(scan, target_group):
             pk = (origin[1].replace("-", "_"), origin[2])
         else:
             pk = (key[0], "git:" + origin[2][:8])
+        unit_pkg[key] = pk
         p = by_pkg[pk]
         p["copies"] += copies
         p["units"] += 1
@@ -332,7 +358,59 @@ def analyze_units(scan, target_group):
         p["largest"] = max(p["largest"], largest)
     dep["packages"] = len(by_pkg)
     dep["after_pkg_share"] = sum(p["largest"] for p in by_pkg.values())
-    return dep, local, unknown, by_pkg, origins
+    return dep, local, unknown, by_pkg, origins, unit_pkg
+
+
+def analyze_causes(scan, unit_pkg):
+    """Explain why packages have several build units, from Cargo's fingerprint files.
+
+    Returns counts and bytes per cause. The bytes add up to the gap between
+    "one copy per build unit" and "one copy per package" for the units that
+    have a readable fingerprint.
+    """
+    units = []                     # (package, bytes of one copy, fingerprint)
+    missing = 0
+    for key, pk in unit_pkg.items():
+        path = scan.fpfile.get(key[1])
+        fp = None
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    fp = json.load(f)
+            except (OSError, ValueError):
+                fp = None
+        if not isinstance(fp, dict):
+            missing += 1
+            continue
+        units.append((pk, max(scan.units[key].values()), fp))
+
+    def kept(depth):
+        """Units and bytes left if units equal on the first `depth` levels were merged."""
+        groups = {}
+        for pk, size, fp in units:
+            prefix = tuple(part for _label, get in CAUSE_LEVELS[:depth] for part in get(fp))
+            g = (pk, prefix)
+            groups[g] = max(groups.get(g, 0), size)
+        return len(groups), sum(groups.values())
+
+    total_units = len(units)
+    total_bytes = sum(size for _pk, size, _fp in units)
+    rows = []
+    prev_units, prev_bytes = kept(0)
+    packages = prev_units
+    for depth, (label, _get) in enumerate(CAUSE_LEVELS, 1):
+        n, b = kept(depth)
+        rows.append({"cause": label, "extra_units": n - prev_units, "bytes": b - prev_bytes})
+        prev_units, prev_bytes = n, b
+    rows.append({"cause": CAUSE_REST, "extra_units": total_units - prev_units, "bytes": total_bytes - prev_bytes})
+    return {
+        "packages": packages,
+        "units": total_units,
+        "units_without_fingerprint": missing,
+        "extra_units": total_units - packages,
+        "extra_bytes": sum(r["bytes"] for r in rows),
+        "causes": rows,
+    }
 
 
 def content_duplicates(files):
@@ -424,7 +502,8 @@ def main():
         scan.scan_target(t, i)
         target_group[i] = repo_group(os.path.dirname(t))
 
-    dep, local, unknown, by_pkg, origins = analyze_units(scan, target_group)
+    dep, local, unknown, by_pkg, origins, unit_pkg = analyze_units(scan, target_group)
+    causes = analyze_causes(scan, unit_pkg)
     locks = analyze_locks(lockfiles)
     content = None
     if args.hash:
@@ -521,6 +600,27 @@ def main():
         out("  Note: the same version is not the same build configuration (features may differ),\n")
         out("  so this is an upper bound for crate-level sharing.\n")
 
+    out("\n-- 5. Why packages have several build units (dependencies with a fingerprint file) --\n")
+    if causes["units"] == 0:
+        out("  No fingerprint files were found for dependency build units.\n")
+    else:
+        out("  %d packages exist as %d build units, %.2f per package.\n"
+            % (causes["packages"], causes["units"], causes["units"] / float(causes["packages"])))
+        out("  %d units go beyond one per package and hold %s. They split as follows;\n"
+            % (causes["extra_units"], human(causes["extra_bytes"])))
+        out("  each unit is counted under the first cause in this order that applies to it.\n\n")
+        out("  %-48s %8s %7s %10s\n" % ("cause", "units", "share", "bytes"))
+        for row in causes["causes"]:
+            out("  %-48s %8d %7s %10s\n"
+                % (row["cause"], row["extra_units"], pct(row["extra_units"], causes["extra_units"]),
+                   human(row["bytes"])))
+        out("\n  Units built by another toolchain or for another platform can only be evicted.\n")
+        out("  Across profiles the analysis could be shared, the machine code could not.\n")
+        out("  Feature sets and upstream differences are where function-level sharing could help.\n")
+        if causes["units_without_fingerprint"]:
+            out("  %d dependency units have no readable fingerprint and are not included.\n"
+                % causes["units_without_fingerprint"])
+
     if derr or scan.errors:
         out("\n%d directories or files were skipped (permissions or similar).\n" % (derr + scan.errors))
     out("\nfinished in %.1f seconds.\n" % (time.time() - t0))
@@ -541,6 +641,7 @@ def main():
                 for (n, v), p in sorted(by_pkg.items(), key=lambda kv: -kv[1]["bytes"])[:200]
             ],
             "content_check": content,
+            "build_unit_causes": causes,
             "lockfiles": locks,
         }
         with open(args.json, "w", encoding="utf-8") as f:
