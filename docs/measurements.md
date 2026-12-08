@@ -593,6 +593,69 @@ units; the other trees rebuilt nothing.
 - The disk figures are for four worktrees of one project. They are not the
   12 GiB acceptance figure, which is defined on the 53 build directories.
 
+## 2026-12-08: path trimming and the debug info policy in the pool tool
+
+Linux x86-64, 4 cores, cargo and rustc 1.97.0 with `RUSTC_BOOTSTRAP=1`, the
+generated project of the previous section. Single runs. Not yet run on the host.
+
+The tool now passes two settings to every pooled build: Cargo's unstable
+`trim-paths = "all"`, and `debug = false` for each external package by name.
+`--debug-deps NAME,...` or `--debug-deps all` leaves debug info on for those
+packages; each choice has its own sub-pool, seeded with hard links from a
+sub-pool that differs only in this choice.
+
+**Paths.** With `trim-paths = "all"` and `CARGO_INCREMENTAL=0`, two worktrees
+with the same source, built by plain Cargo into separate directories, produced
+byte-identical `.rlib`, `.rmeta` and `.o` files for local and external packages
+alike, and byte-identical executables. In the pool, after all the steps below,
+no `.rlib`, `.rmeta` or `.o` file outside the incremental caches contained a
+worktree path or a pool path. Without `CARGO_INCREMENTAL=0`, which the tool does
+not set, the identity of local artifacts was not measured.
+
+**A wildcard is wrong here.** `profile.dev.package."*".debug = false` also
+removed the debug info of the local path dependency, which is not a workspace
+member: the debugger stopped in it without line information. The tool therefore
+names the external packages one by one.
+
+**Disk**, the same work in each row: `run` and `test` in four worktrees.
+
+| Configuration | Total | Shared units | Private directories |
+| --- | --- | --- | --- |
+| Plain Cargo, four target directories | 2.898 GiB | | |
+| Pool, before this change | 1.203 GiB | 0.565 GiB | 0.638 GiB |
+| Pool, paths trimmed, dependencies without debug info | 0.507 GiB | 0.324 GiB | 0.183 GiB |
+
+**Debug info on demand**, in one worktree, after the above.
+
+| Step | Time | External units reused | Pool root afterwards |
+| --- | --- | --- | --- |
+| `--debug-deps tokio,serde_json,regex`, `run` | 9.8 s | 119 of 130, from the sibling sub-pool | 0.614 GiB |
+| Back to the default, `run` | 0.4 s | 130 of 130, local units fresh | 0.614 GiB |
+| `--debug-deps all`, `run` | 26.4 s | 1 of 130 | 1.162 GiB |
+
+Each debug choice recompiled the worktree's local packages once, because the
+private build directory is per sub-pool.
+
+**Debugger**, gdb started in the worktree root. With the default, a breakpoint
+in the local path dependency was hit with file, line and source text, and a
+function of `tokio` was not known to the debugger. After `--debug-deps tokio`
+the breakpoint in `tokio` was hit with its argument, source lines and a
+backtrace into the local `main`; the registry source directory was given to gdb
+with `directory`. Started from another directory, gdb did not find the local
+source until given the worktree with `directory`.
+
+### What it shows
+
+- On this project the two settings cut the pool root by 58%, and most of that
+  came out of the private directories: executables linked against
+  dependencies without debug info are smaller.
+- Debugging local code works unchanged from the worktree root. Debugging inside
+  a dependency costs one rebuild of that package and its dependents first.
+- Every debug choice that has been used stays on disk until the quota evicts
+  it. Nothing removes it sooner.
+- One generated project on Linux. The host, a real project and LLDB are not
+  covered.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

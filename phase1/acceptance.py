@@ -189,6 +189,34 @@ def main():
     row = pool_run(pool, trees[0], "run")
     check(row["exit"] == 0 and row["role"] == "writer" and row["stdout"].strip() == "43",
           "an evicted sub-pool is rebuilt on demand", row)
+
+    def artifacts(row):
+        return [p for p in (pool / "pools" / row["pool"]).rglob("*")
+                if p.suffix in (".rlib", ".rmeta", ".o")]
+
+    def mentions(paths, *needles):
+        return [str(p) for p in paths if any(n in p.read_bytes() for n in needles)]
+
+    private = [p for p in (pool / "private").glob("*/views/**/*.rlib")
+               if "fixture_private" in p.name]
+    check(artifacts(row) and private
+          and not mentions(artifacts(row) + private, os.fsencode(root)),
+          "no pooled or local library embeds a worktree or build directory path", row)
+    check(not mentions(artifacts(row), b".debug_info") and mentions(private, b".debug_info"),
+          "external packages carry no debug info, local packages keep theirs", row)
+    plain = row["pool"]
+    row = pool_run(pool, trees[0], "test", extra=["--debug-deps", "fixture-dev"])
+    check(row["exit"] == 0 and row["role"] == "writer" and row["pool"] != plain
+          and "test dev ... ok" in row["stdout"] and mentions(artifacts(row), b".debug_info"),
+          "debug info for a named external package is built in its own sub-pool", row)
+    check(row.get("seeded_from") == plain and 0 < row["fresh"] < row["external"],
+          "which reuses the unaffected units of the sub-pool without it", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["role"] == "reader" and row["pool"] == plain and row["local"] == row["local_fresh"],
+          "going back reads the sub-pool without debug info and rebuilds nothing", row)
+    row = pool_run(pool, trees[0], "run", extra=["--debug-deps", "nonsense"])
+    check(row["exit"] != 0 and "not an external package" in row["stderr"],
+          "an unknown package name is refused", row)
     print("all checks passed in " + str(root))
 
 

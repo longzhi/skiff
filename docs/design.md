@@ -49,7 +49,7 @@ in [measurements.md](measurements.md).
 | --- | --- | --- |
 | Sharing external dependencies | Supported | A shared pool compiled 60% fewer dependency units; four worktrees reading one warm pool built in 7.1 s, all correct |
 | Deduplicating by object member | Supported | Object files of same-named libraries were identical in 26 of 26 pairs; 99.80% of local object bytes were identical after path remapping |
-| Dependencies without debug info, rebuilt on demand | Supported, at a cost | Build directory 26.8% smaller; 37 s before the first debugging session; superseded artifacts must be evicted |
+| Dependencies without debug info, rebuilt on demand | Supported, at a cost | Build directory 26.8% smaller; 37 s before the first debugging session; superseded artifacts must be evicted; in the pool tool on one generated project, 58% less disk and 9.8 s to restore three dependencies |
 | Sharing local code | Wrong when keyed by build-unit identity | Four worktrees ran one another's program; needs keying by source content |
 | Global scheduler | Premise not confirmed | Two concurrent builds used 7.87 of 24 cores |
 | Function-level sharing of dependencies, for disk | Small | Candidate artifacts were 5.78 GiB |

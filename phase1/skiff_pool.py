@@ -2,7 +2,8 @@
 """Run a Cargo command for one worktree against a shared, read-only pool of
 external dependencies.
 
-    skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--report FILE] -- test --no-run
+    skiff_pool.py POOL PROJECT [--max-bytes N] [--refresh] [--debug-deps all|NAME,...]
+                  [--report FILE] -- test --no-run
 
 Scope of this version: worktrees that share one Cargo.lock (the same
 repository at commits with the same lockfile). Each distinct set of inputs
@@ -30,7 +31,7 @@ Afterwards superseded generations that no reader holds are deleted, and if
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
 import json
@@ -43,6 +44,7 @@ import time
 import uuid
 
 LAYOUT_FLAG = "build-dir-new-layout"
+TRIM_FLAG = "trim-paths"
 POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
 PRIVATE_ONLY_ARGS = ("--release", "-r", "--profile", "--target", "--target-dir",
                      "--config", "--manifest-path", "--message-format", "-Z")
@@ -125,12 +127,20 @@ def split_command(command):
     return command
 
 
-def inputs(cargo, project):
-    """Return (key, external package ids -> names, extra cargo flags)."""
+def inputs(cargo, project, debug_deps):
+    """Return (key, external package ids -> names, extra cargo flags, policy).
+
+    The policy is a list of --config arguments, the same for every worktree:
+    paths are trimmed so that no artifact embeds a worktree or build
+    directory, and external packages are built without debug info unless
+    debug_deps names them (or is "all"). Local packages keep the project's
+    own debug setting. The policy is part of the key, so each debug choice
+    has its own sub-pool and the quota evicts the ones no longer used."""
     cargo_version = version(cargo, "-V")
     unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
-    listed = LAYOUT_FLAG in subprocess.run(
+    unstable_help = subprocess.run(
         [cargo, "-Z", "help"], capture_output=True, text=True).stdout
+    listed = LAYOUT_FLAG in unstable_help
     if listed and not unstable:
         raise Unsupported("this Cargo needs nightly for the per-unit layout")
     if not listed and "nightly" not in cargo_version:
@@ -147,18 +157,33 @@ def inputs(cargo, project):
     # the layout keys directories by name, and local code must never be pooled.
     packages = {p["id"]: p["name"] for p in meta["packages"]
                 if p["source"] is not None and p["name"] not in local}
+    policy = []
+    if "-Z " + TRIM_FLAG in unstable_help:
+        flags.append("-Z" + TRIM_FLAG)
+        policy.append('profile.dev.trim-paths="all"')
+    else:
+        log("this Cargo cannot trim paths; artifacts will embed build paths")
+    wanted = set(filter(None, debug_deps.split(",")))
+    unknown = wanted - {"all"} - set(packages.values())
+    if unknown:
+        raise SystemExit("skiff-pool: --debug-deps: not an external package: "
+                         + ", ".join(sorted(unknown)))
+    if "all" not in wanted:
+        policy += ["profile.dev.package.%s.debug=false" % name
+                   for name in sorted(set(packages.values()) - wanted)]
     key = {
-        "format": 2,
+        "format": 3,
         "cargo": cargo_version,
         "rustc": compiler,
         "lock": digest(Path(meta["workspace_root"]) / "Cargo.lock"),
         "packages": sorted(packages),
         "flags": flags,
+        "policy": policy,
         "env": {name: os.environ.get(name) for name in (
             "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")},
     }
-    return key, packages, flags
+    return key, packages, flags, policy
 
 
 # ----------------------------------------------------------- running cargo
@@ -179,11 +204,12 @@ def point_view(view, names, units, create):
             os.replace(tmp, link)
 
 
-def run_cargo(cargo, flags, command, project, view, target, units, packages):
+def run_cargo(cargo, flags, policy, command, project, view, target, units, packages):
     """Run the command. Return a dict with what Cargo reported."""
     env = dict(os.environ, CARGO_BUILD_BUILD_DIR=str(view),
                CARGO_TARGET_DIR=str(target))
     cmd = [cargo, *flags, command[0], "--locked", "--message-format=json",
+           *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
     seen = fresh = local = local_fresh = 0
     complete, finished, local_error, misplaced = set(), None, False, False
@@ -240,10 +266,13 @@ def read_manifest(gen):
     return json.loads((gen / "manifest.json").read_text())
 
 
-def seed(new_units, old, manifest):
-    """Hard-link every complete unit of the old generation into the new one."""
+def seed(new_units, old, manifest, names=None):
+    """Hard-link every complete unit of the old generation into the new one,
+    or only the units of the named packages."""
     old_units = old / "units"
     for unit in manifest["units"]:
+        if names is not None and unit.split("/")[0] not in names:
+            continue
         for directory, _, files in os.walk(old_units / unit):
             rel = Path(directory).relative_to(old_units)
             (new_units / rel).mkdir(parents=True, exist_ok=True)
@@ -289,6 +318,29 @@ def pin(pool):
             return gen, lease
         lease.__exit__(None, None, None)
     raise Unsupported("could not pin a generation")
+
+
+@contextmanager
+def sibling(pools, pool, key):
+    """Yield (generation, manifest) of another sub-pool that differs from
+    this one only in policy, pinned against collection and eviction, or
+    (None, None). Its units for unchanged packages are the same units."""
+    base = dict(key, policy=None)
+    for other in sorted(pools.iterdir()):
+        if other == pool or not (other / "current").is_symlink():
+            continue
+        with flock(other / "use.lock", shared=True, blocking=False) as held:
+            gen, lease = pin(other) if held else (None, None)
+            if gen is None:
+                continue
+            try:
+                manifest = read_manifest(gen)
+                if dict(manifest["key"], policy=None) == base:
+                    yield gen, manifest
+                    return
+            finally:
+                lease.__exit__(None, None, None)
+    yield None, None
 
 
 def collect(pool):
@@ -349,11 +401,11 @@ def use(pool):
 
 # -------------------------------------------------------------------- main
 
-def pooled(root, project, cargo, command, refresh, max_bytes):
+def pooled(root, project, cargo, command, refresh, max_bytes, debug_deps):
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags = inputs(cargo, project)
+    key, packages, flags, policy = inputs(cargo, project, debug_deps)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
@@ -367,7 +419,7 @@ def pooled(root, project, cargo, command, refresh, max_bytes):
 
     def attempt(units, writer):
         point_view(view, names, units, writer)
-        return run_cargo(cargo, flags, command, project, view, target,
+        return run_cargo(cargo, flags, policy, command, project, view, target,
                          units, packages)
 
     def finish(result, role, gen):
@@ -382,17 +434,24 @@ def pooled(root, project, cargo, command, refresh, max_bytes):
             units = gen / "units"
             units.mkdir(parents=True)
             try:
-                if old:
-                    seed(units, old, old_manifest)
-                result = attempt(units, True)
-                if result["misplaced"]:
-                    raise Unsupported("unexpected Cargo output layout")
-                # Cargo exited by itself, so every unit it reported is whole,
-                # even if a later unit or local code failed.
-                complete = result["complete"] | set(
-                    old_manifest["units"] if old_manifest else ())
-                checkpoint("before-seal")
-                seal(gen, key, complete, old, old_manifest)
+                with sibling(pools, pool, key) if not (old or refresh) else (
+                        nullcontext((None, None))) as (other, other_manifest):
+                    if old:
+                        seed(units, old, old_manifest)
+                    elif other:
+                        seed(units, other, other_manifest, names)
+                        report["seeded_from"] = other.parent.name
+                    result = attempt(units, True)
+                    if result["misplaced"]:
+                        raise Unsupported("unexpected Cargo output layout")
+                    # Cargo exited by itself, so every unit it reported is
+                    # whole, even if a later unit or local code failed. Units
+                    # seeded from a sibling are kept only if Cargo used them.
+                    complete = result["complete"] | set(
+                        old_manifest["units"] if old_manifest else ())
+                    checkpoint("before-seal")
+                    seal(gen, key, complete, old or other,
+                         old_manifest or other_manifest)
                 tmp = pool / (".next-" + gen.name)
                 tmp.symlink_to(gen.name, target_is_directory=True)
                 checkpoint("before-switch")
@@ -455,11 +514,11 @@ def private(root, project, cargo, command):
     return {"role": "private", "code": code, "target": str(tree / "target")}
 
 
-def run(root, project, command, refresh=False, max_bytes=0):
+def run(root, project, command, refresh=False, max_bytes=0, debug_deps=""):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
     try:
-        return pooled(root, project, cargo, command, refresh, max_bytes)
+        return pooled(root, project, cargo, command, refresh, max_bytes, debug_deps)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
         return dict(private(root, project, cargo, command), reason=str(reason))
@@ -476,11 +535,15 @@ def main():
     parser.add_argument("--max-bytes", type=int,
                         default=int(os.environ.get("SKIFF_POOL_MAX_BYTES", "0")),
                         help="evict idle sub-pools above this size")
+    parser.add_argument("--debug-deps", metavar="all|NAME,...",
+                        default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
+                        help="build these external packages with debug info")
     parser.add_argument("--report", type=Path, help="write a JSON report here")
     argv = sys.argv[1:]
     cut = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
-    report = run(args.pool, args.project, command, args.refresh, args.max_bytes)
+    report = run(args.pool, args.project, command, args.refresh, args.max_bytes,
+                 args.debug_deps)
     if args.report:
         args.report.write_text(json.dumps(report, sort_keys=True))
     log(" ".join(k + "=" + str(report[k]) for k in
