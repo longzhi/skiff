@@ -970,6 +970,52 @@ generated project gdb lists a registry dependency's source the same way.
 Standard library sources were not checked: `rust-src` is not installed here.
 Not run on the host.
 
+## 2026-12-08: the four tool changes on the host, at commit da3c3e8
+
+Reported by the host operator. macOS on arm64, stable Cargo and rustc 1.98.0
+with `RUSTC_BOOTSTRAP=1`, ordinary user, everything in `/tmp`. The same two
+lockfiles of project A as before (X: 259 packages, Y: 273).
+
+- `acceptance.py`: 64 passed, 0 failed, 2 skipped (no gdb; the LLDB
+  counterparts ran).
+- **One pool.** X `build` writer 0 of 227, Y `build` writer 227 of 239, both
+  `test --no-run` readers with everything fresh. One pool, one generation, no
+  seeding. Test subset equal to plain Cargo in both trees.
+- **Eviction of units.** Tree X built with a quota one third of the pool
+  below the total: tree Y's private directory and target directory and the 12
+  units only Y uses (15,396,864 bytes) were evicted. The total stayed
+  10,108,928 bytes over the quota and the tool said so: everything left was in
+  use by that build. Afterwards four builds in both trees ran without
+  fallback or permission error; Y rebuilt its 12 units; tests equal to plain
+  Cargo.
+- **Target directories under the quota.** With a quota that fits only tree Y,
+  a build in Y deleted X's private directory and X's whole target directory
+  and kept its own. X then rebuilt in 3.3 s with all 227 external units fresh
+  and both local units recompiled; program output byte-identical to plain
+  Cargo.
+- A target directory held 20,480 bytes of its own on APFS: the finished
+  programs are hard links into the build directory.
+- **Forwarder.** From a subdirectory and from the root the same private
+  directory was used. `metadata`, `--version` and `fmt --check` gave
+  byte-identical output with and without it and added no log line.
+  `build --release` was logged as a fallback with its reason. The program was
+  in `./target/debug`, and `git status` stayed clean.
+- **LLDB started in `/`.** Without the generated file no source lines, with it
+  source lines for a local function and for a standard library function
+  (`rust-src` installed). Local variables were readable either way.
+- **Overhead of a build with nothing to do**, median of five: 560 ms through
+  the tool against 138 ms with plain Cargo, 422 ms more.
+
+### What was done about the overhead
+
+Measured on Linux on the generated project, the largest part was `cargo
+metadata` (173 ms of about 415 ms), followed by four small questions to the
+toolchain. Both are now kept between runs: the metadata per worktree until
+the lockfile, a local manifest, a Cargo configuration file or Cargo's
+environment changes, the toolchain facts per Cargo version. On Linux, three
+runs each: about 310 ms through the tool against about 172 ms with plain
+Cargo, where it was about 480 ms before. Not measured on the host.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

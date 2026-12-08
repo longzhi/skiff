@@ -187,7 +187,76 @@ def trim_flags(cargo, cargo_version, root):
     return found
 
 
-def inputs(cargo, project, debug_deps, root):
+def toolchain(cargo, cargo_version, root):
+    """Facts about the toolchain, asked once per Cargo version and compiler
+    choice: each question starts a process, and several of them on every
+    build cost more than a build that has nothing to do."""
+    ident = json.dumps([cargo_version, os.environ.get("RUSTC"), shutil.which("rustc"),
+                        os.environ.get("RUSTUP_TOOLCHAIN")])
+    cache = root / "probes" / ("toolchain-%s.json" % hashlib.sha256(
+        ident.encode()).hexdigest()[:16])
+    try:
+        return json.loads(cache.read_text())
+    except (FileNotFoundError, ValueError):
+        pass
+    rustc = os.environ.get("RUSTC", "rustc")
+    facts = {
+        "layout": LAYOUT_FLAG in subprocess.run(
+            [cargo, "-Z", "help"], capture_output=True, text=True).stdout,
+        "compiler": version(rustc, "-vV"),
+        "sysroot": subprocess.run([rustc, "--print", "sysroot"],
+                                  capture_output=True, text=True).stdout.strip(),
+    }
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_name(".%s-%s" % (cache.name, uuid.uuid4().hex))
+    tmp.write_text(json.dumps(facts))
+    os.replace(tmp, cache)
+    return facts
+
+
+def metadata(cargo, cargo_version, host, project, workspace, cache):
+    """`cargo metadata` for the project, kept in the worktree's private
+    directory for as long as nothing it was computed from has changed: the
+    lockfile, the manifests of all local packages, Cargo's configuration
+    files and its environment."""
+    def state(files):
+        seen = {}
+        for name in files:
+            try:
+                st = os.stat(name)
+                seen[name] = [st.st_mtime_ns, st.st_size]
+            except OSError:
+                seen[name] = None
+        return seen
+
+    home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    fixed = [cargo_version, host, {k: v for k, v in sorted(os.environ.items())
+                                   if k.startswith(("CARGO_", "RUSTUP_"))}]
+    try:
+        kept = json.loads(cache.read_text())
+        if kept["fixed"] == fixed and kept["files"] == state(kept["files"]):
+            return kept["meta"]
+    except (FileNotFoundError, ValueError, KeyError):
+        pass
+    files = [str(Path(directory) / ".cargo" / name)
+             for directory in (workspace, *workspace.parents)
+             for name in ("config.toml", "config")]
+    files += [str(home / "config.toml"), str(home / "config"),
+              str(workspace / "Cargo.toml"), str(workspace / "Cargo.lock")]
+    before = state(files)
+    meta = json.loads(subprocess.check_output(
+        [cargo, "metadata", "--locked", "--format-version=1",
+         "--filter-platform", host], cwd=project, text=True))
+    manifests = [p["manifest_path"] for p in meta["packages"] if p["source"] is None]
+    seen = dict(before, **state(manifests))
+    if before == state(files):  # nothing changed while Cargo was reading
+        tmp = cache.with_name(".%s-%s" % (cache.name, uuid.uuid4().hex))
+        tmp.write_text(json.dumps({"fixed": fixed, "files": seen, "meta": meta}))
+        os.replace(tmp, cache)
+    return meta
+
+
+def inputs(cargo, project, workspace, debug_deps, root):
     """Return (key, external package ids -> names, extra cargo flags, policy,
     package names -> their directory in the pool).
 
@@ -201,20 +270,19 @@ def inputs(cargo, project, debug_deps, root):
     debug setting. Each debug choice has its own pool."""
     cargo_version = version(cargo, "-V")
     unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
-    unstable_help = subprocess.run(
-        [cargo, "-Z", "help"], capture_output=True, text=True).stdout
-    listed = LAYOUT_FLAG in unstable_help
+    facts = toolchain(cargo, cargo_version, root)
+    listed = facts["layout"]
     if listed and not unstable:
         raise Unsupported("this Cargo needs nightly for the per-unit layout")
     if not listed and "nightly" not in cargo_version:
         raise Unsupported("per-unit build layout not available: " + cargo_version)
     flags = ["-Z" + LAYOUT_FLAG] if listed else []
-    compiler = version(os.environ.get("RUSTC", "rustc"), "-vV")
+    compiler = facts["compiler"]
     host = next(line.split(": ", 1)[1] for line in compiler.splitlines()
                 if line.startswith("host: "))
-    meta = json.loads(subprocess.check_output(
-        [cargo, "metadata", "--locked", "--format-version=1",
-         "--filter-platform", host], cwd=project, text=True))
+    tree = tree_dir(root, workspace)
+    tree.mkdir(parents=True, exist_ok=True)
+    meta = metadata(cargo, cargo_version, host, project, workspace, tree / "metadata.json")
     local = {p["name"] for p in meta["packages"] if p["source"] is None}
     # An external package that shares a name with a local one stays private:
     # the layout keys directories by name, and local code must never be pooled.
@@ -276,10 +344,10 @@ def inputs(cargo, project, debug_deps, root):
                  if packages[i] == name]
         dirs[name] = name + "-" + hashlib.sha256(
             json.dumps(ident).encode()).hexdigest()[:16]
-    return key, packages, flags, policy, dirs, compiler, Path(meta["target_directory"])
+    return key, packages, flags, policy, dirs, facts, Path(meta["target_directory"])
 
 
-def debugger_files(tree, workspace, compiler):
+def debugger_files(tree, workspace, facts):
     """Write command files that let a debugger started anywhere find the
     sources behind trimmed paths, and return their directory. Use them with
     `lldb -s FILE` or `gdb -x FILE`. Started in the workspace root, a
@@ -291,10 +359,9 @@ def debugger_files(tree, workspace, compiler):
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     sources = sorted(p for kind in ("registry/src", "git/checkouts")
                      for p in (home / kind).glob("*") if p.is_dir())
-    commit = next((line.split(": ", 1)[1] for line in compiler.splitlines()
+    commit = next((line.split(": ", 1)[1] for line in facts["compiler"].splitlines()
                    if line.startswith("commit-hash: ")), None)
-    sysroot = subprocess.run([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"],
-                             capture_output=True, text=True).stdout.strip()
+    sysroot = facts["sysroot"]
     std = Path(sysroot) / "lib" / "rustlib" / "src" / "rust"
     lldb = ['settings append target.source-map "." "%s"' % workspace]
     lldb += ['settings append target.source-map "%s" "%s"' % (p.name, p) for p in sources]
@@ -747,7 +814,8 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs, compiler, target = inputs(cargo, project, debug_deps, root)
+    key, packages, flags, policy, dirs, facts, target = inputs(
+        cargo, project, workspace, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
@@ -819,7 +887,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
         started = stamp(tree / "build.lock")
         (tree / "project").write_text(str(workspace))
         (tree / "artifacts").write_text(str(target))
-        report["debugger"] = str(debugger_files(tree, workspace, compiler))
+        report["debugger"] = str(debugger_files(tree, workspace, facts))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
             if other.name != key_id and not (pools / other.name).exists():
