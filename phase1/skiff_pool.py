@@ -315,7 +315,7 @@ def inputs(cargo, project, workspace, debug_deps, root):
                             capture_output=True, text=True).stdout.strip()
     repository = (project / common).resolve() if common else Path(meta["workspace_root"])
     key = {
-        "format": 5,
+        "format": 6,
         "cargo": cargo_version,
         "rustc": compiler,
         "repository": str(repository),
@@ -325,13 +325,18 @@ def inputs(cargo, project, workspace, debug_deps, root):
             "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_BOOTSTRAP",
             "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")},
     }
-    # Cargo names a unit's directory after the package name and a hash, and
-    # that hash does not tell two revisions of a git dependency apart. So
-    # each package gets a pool directory named after everything that
-    # determines its source: its own id and exact source (which carries the
-    # git revision or registry) and those of all packages it depends on.
-    # Within such a directory the choice of unit is left to Cargo's unit
-    # hash and fingerprints.
+    # Cargo names a unit's directory after the package name and a hash. For
+    # registry packages that hash tells every version and dependency choice
+    # apart, so one pool directory per package name serves all worktrees,
+    # and a worktree's link to it never moves. That matters: files inside
+    # pooled units name other pooled files through the link of whichever
+    # worktree compiled them.
+    #
+    # The hash does not tell two revisions of a git dependency apart. A
+    # package that is not from a registry, or depends on one that is not,
+    # gets a directory named after its exact source and those of everything
+    # it depends on. A worktree's links to such directories move when its
+    # lockfile changes, so each combination of them gets its own view.
     edges = {node["id"]: node["dependencies"] for node in meta["resolve"]["nodes"]}
     sources = {p["id"]: p["source"] for p in meta["packages"]}
 
@@ -344,13 +349,22 @@ def inputs(cargo, project, workspace, debug_deps, root):
                     todo.append(dep)
         return sorted([dep, sources.get(dep)] for dep in seen)
 
-    dirs = {}
-    for name in set(packages.values()):
+    def registry(source):
+        return bool(source) and source.startswith(("registry+", "sparse+"))
+
+    dirs, moving = {}, []
+    for name in sorted(set(packages.values())):
         ident = [[i, sources[i], closure(i)] for i in sorted(packages)
                  if packages[i] == name]
-        dirs[name] = name + "-" + hashlib.sha256(
-            json.dumps(ident).encode()).hexdigest()[:16]
-    return key, packages, flags, policy, dirs, facts, Path(meta["target_directory"])
+        if all(registry(source) and all(registry(s) for _, s in deps)
+               for _, source, deps in ident):
+            dirs[name] = name
+        else:
+            dirs[name] = name + "-" + hashlib.sha256(
+                json.dumps(ident).encode()).hexdigest()[:16]
+            moving.append(dirs[name])
+    variant = hashlib.sha256(json.dumps(moving).encode()).hexdigest()[:8] if moving else ""
+    return key, packages, flags, policy, dirs, variant, facts, Path(meta["target_directory"])
 
 
 def debugger_files(tree, workspace, facts):
@@ -398,7 +412,7 @@ def repair_views(root, key_id, pool):
     if nobody holds that generation's lease any more: the writer has
     published and moved on, or died."""
     free = {}
-    for link in root.glob("private/*/views/%s/debug/build/*" % key_id):
+    for link in root.glob("private/*/views/%s*/debug/build/*" % key_id):
         if not link.is_symlink():
             continue
         dest = Path(os.readlink(link))
@@ -723,7 +737,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
                 if not idle:
                     continue
                 for view in tree.glob("views/*"):
-                    if not (root / "pools" / view.name).exists():
+                    if not (root / "pools" / view.name.split("-")[0]).exists():
                         remove_tree(view)
                 if not (tree / "project").exists() and not any(tree.glob("views/*")):
                     remove_tree(tree)
@@ -820,7 +834,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     command = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs, facts, target = inputs(
+    key, packages, flags, policy, dirs, variant, facts, target = inputs(
         cargo, project, workspace, debug_deps, root)
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
@@ -829,7 +843,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     tree = tree_dir(root, workspace)
     # Intermediate files go to the private directory; the finished programs
     # stay where plain Cargo puts them, normally ./target in the worktree.
-    view = tree / "views" / key_id
+    view = tree / "views" / (key_id + ("-" + variant if variant else ""))
     report = {"pool": key_id, "target": str(target), "private": str(tree)}
 
     def attempt(units, writer):
@@ -896,7 +910,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
         report["debugger"] = str(debugger_files(tree, workspace, facts))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
-            if other.name != key_id and not (pools / other.name).exists():
+            if not (pools / other.name.split("-")[0]).exists():
                 shutil.rmtree(other, ignore_errors=True)
         try:
             for _ in range(5):

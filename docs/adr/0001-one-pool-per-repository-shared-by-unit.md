@@ -18,9 +18,15 @@ is estimated at 19.611 GiB more and going across repositories adds only
 ## Consequences
 
 - Cargo's unit directory hash does not tell two revisions of a git dependency
-  apart. A package's directory in the pool is therefore named after its exact
-  source and the exact sources of everything it depends on; inside that
-  directory the choice of unit is Cargo's.
+  apart. A package that comes from git, or depends on one that does, therefore
+  gets a pool directory named after its exact source and the exact sources of
+  everything it depends on. A registry package gets one directory named after
+  the package; inside a directory the choice of unit is Cargo's.
+- Files in a pooled unit name other pooled files through the build directory
+  of the worktree that compiled it. A worktree's links into the pool must
+  therefore never move or disappear while the pool exists. Links to registry
+  packages never move; for the others a worktree has one build directory per
+  combination of directories.
 - A pool only grows as lockfiles change, so eviction has to work on single
   units, not on whole pools.
 - Sealed units cannot be rewritten, and Cargo rewrites a unit when one of its

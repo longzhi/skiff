@@ -66,7 +66,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 67 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 68 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -77,7 +77,7 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 67 of 67 |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 68 of 68 |
 | macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit 019495f, two skipped for lack of gdb; the fallback for an outdated lockfile has not been run there |
 
 On a real project on macOS and on a generated project with registry
@@ -113,6 +113,8 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   is installed (`rust-src`).
 - A build with nothing to do takes longer than with plain Cargo: 422 ms more
   on the host before `cargo metadata` was cached, 203 ms more after.
+- When a git dependency changes revision in a worktree, that worktree gets a
+  new build directory and compiles its local packages again once.
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until

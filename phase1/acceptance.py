@@ -340,6 +340,8 @@ def main():
     offset(trees[2], 2)
     offset(trees[0], 3)
     write(root / "fixture-dev", "src/extra.rs", "// a later commit\n")
+    write(root / "fixture-dev", "Cargo.toml",
+          (PACKAGE % "fixture-dev").replace("0.1.0", "0.2.0"))  # so Cargo's unit hash differs
     commit(root / "fixture-dev")
     subprocess.run([CARGO, "update", "-p", "fixture-dev"], cwd=trees[2], check=True,
                    capture_output=True)
@@ -358,6 +360,17 @@ def main():
     check([r["stdout"].strip() for r in rows] == ["42", "43"]
           and all(r["role"] == "reader" and r["pool"] == first["pool"] for r in rows),
           "afterwards both read the same generation and print their own value", rows)
+    # The tree that compiled the units of the new lockfile leaves it, and
+    # another tree arrives there.
+    newer = (trees[2] / "Cargo.lock").read_text()
+    git(trees[2], "checkout", "-q", "Cargo.lock")
+    back = pool_run(pool, trees[2], "test")
+    (trees[0] / "Cargo.lock").write_text(newer)
+    row = pool_run(pool, trees[0], "test")
+    check(back["exit"] == row["exit"] == 0 and back["role"] == row["role"] == "reader"
+          and row["fresh"] == row["external"] and "test dev ... ok" in row["stdout"],
+          "units stay usable by others after the worktree that compiled them "
+          "changes its lockfile", [back, row])
 
     # A debugger started somewhere else, with and without the generated file.
     offset(trees[0], 3)

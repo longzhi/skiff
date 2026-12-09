@@ -1129,6 +1129,33 @@ leaves when Cargo itself runs on Linux, so these four were most likely built
 inside a Linux container or virtual machine with the directory shared from the
 host. The files alone cannot prove it.
 
+## 2026-12-09: a worktree that changes its lockfile broke sharing for the others
+
+Found on Linux while preparing other work, with a new check. Tree A compiles
+units of a package version; A then moves to a lockfile without that version;
+tree B, which needs those units, could no longer use them: Cargo failed to
+write a fingerprint in the sealed pool, in the reader and again in the writer,
+and the tool fell back to plain Cargo every time. Results stayed correct.
+
+The cause is the one behind the earlier link defect. Files inside a pooled
+unit name other pooled files through the build directory of the worktree that
+compiled them. The pool directory of a package was named after its exact
+dependency closure, so A's link for that package moved when A's lockfile
+changed, and the old paths stopped resolving.
+
+Now a package from a registry whose whole closure is from registries has one
+pool directory, named after the package alone; Cargo's unit hash already
+tells its versions and dependency choices apart. A worktree's link to it
+never moves. Only packages from git, or depending on one, keep a directory
+named after the closure, and a worktree gets a separate build directory per
+combination of those, so old links stay as they are.
+
+Linux, generated project with registry dependencies: after two trees swap
+lockfiles, both read the pool with 154 of 154 external units fresh. The
+fixture (git dependencies, with a version change) passes the new check. Not
+run on the host. The host's 11 fallbacks in the first 12 GiB run have the
+same reason text; whether any had this cause is not known.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
