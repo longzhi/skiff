@@ -1078,6 +1078,47 @@ Seven pools, one generation each.
   exited instead of leaving the command to plain Cargo. Fixed; it is now a
   fallback, and a check covers it.
 
+## 2026-12-09: what the three failing repositories are built for
+
+Reported by the host operator, read-only except for one build. A second run of
+the 12 GiB measurement did not start: the volume could not hold both groups.
+
+The 20 trees that failed in the first run, from the plain group's logs:
+
+| Trees | Repository | First error |
+| --- | --- | --- |
+| 18 | 5 | Local code imports an interface that exists only on Linux |
+| 1 | 7 | A build script cannot find a cross C compiler; the workspace sets an Xtensa target, `build-std` and its own toolchain channel |
+| 1 | 8 | An embedded dependency declares a section the host object format rejects; the project's script builds for a Thumb target in the release profile |
+
+What the old build directories of repository 5 hold (15 of 18 still exist;
+APFS private bytes):
+
+| Directory | Present in | Bytes |
+| --- | --- | --- |
+| `debug/` | 5 | 30,940,205,056 |
+| `release/` | 14 | 13,198,663,680 |
+| `aarch64-unknown-linux-musl` | 12 | 11,740,418,048 |
+| `riscv64gc-unknown-linux-musl` | 2 | 2,396,983,296 |
+| `armv7-unknown-linux-musleabihf` | 1 | 1,052,012,544 |
+| `wasm32-unknown-unknown` | 6 | 451,084,288 |
+
+Its scripts pass `--target` and there is a Docker build path. The host has
+none of its four Linux targets installed and none of their linkers; one tree
+built for one of the targets failed with "can't find crate for `core`".
+
+### What it shows
+
+- **The first 12 GiB run did not measure the real workload.** It built every
+  tree for the host in the dev profile. Three of the seven repositories, 20 of
+  the 32 directories, are built for other targets, and much of repository 5 in
+  the release profile.
+- **The tool does not cover that workload.** It pools the dev profile for the
+  host only; `--target`, `--release` and a configured `build.target` are not
+  shared.
+- Whether repository 5's cross builds ran on the host or in a container is
+  not established.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
