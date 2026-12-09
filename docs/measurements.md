@@ -1179,6 +1179,39 @@ The release units added 0.255 GiB to the pool; a plain release target of one
 tree is 0.262 GiB. Output equal to plain Cargo. Another target was not tried
 on this project. Not run on the host.
 
+## 2026-12-09: the tool inside a Linux container on the host
+
+Reported by the host operator at commit cbcd3d8. Colima 0.10.3 on macOS
+(Virtualization.framework, virtiofs), the image repository 5 is built in:
+Ubuntu 24.04 on arm64, stable Cargo and rustc 1.100.1 with
+`RUSTC_BOOTSTRAP=1`. `acceptance.py` on its own fixture, single runs, times
+including container start.
+
+| Run | User | Where the pool and trees are | Passed | Failed | Time |
+| --- | --- | --- | --- | --- | --- |
+| A | ordinary | the container's own file system | 60 | 0 | 6.8 s |
+| B | ordinary | a host directory through virtiofs | 60 | 0 | 16.5 s |
+| C | root | the same host directory | 1 | 1 | 1.2 s |
+
+A and B skipped the debugger checks (none installed). In C every invocation
+fell back with "root ignores read-only permissions"; the four trees printed
+the right values and nothing was shared.
+
+How repository 5 is built day to day, read from its scripts: as root; a new
+container per build, removed afterwards; the worktree mounted from the host
+with the target directory inside it; Cargo's home inside the image, so
+registry downloads of one build are not kept for the next.
+
+### What it shows
+
+- **The mechanism works in a container and on virtiofs** for an ordinary
+  user: hard links, locks and read-only permissions behave as on Linux.
+- **As repository 5 is built today, nothing would be shared.** The tool
+  refuses root, and its protection of the pool rests on file permissions,
+  which root ignores.
+- A pool on virtiofs made the fixture run 2.4 times slower than on the
+  container's file system. One run each; the cause was not separated.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
