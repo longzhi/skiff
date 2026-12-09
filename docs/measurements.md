@@ -1016,6 +1016,68 @@ environment changes, the toolchain facts per Cargo version. On Linux, three
 runs each: about 310 ms through the tool against about 172 ms with plain
 Cargo, where it was about 480 ms before. Not measured on the host.
 
+## 2026-12-09: the 12 GiB measurement on the host, first run
+
+Reported by the host operator at commit 019495f. macOS on arm64, stable Cargo
+and rustc 1.98.0 with `RUSTC_BOOTSTRAP=1`, ordinary user. `acceptance.py`: 64
+passed, 2 skipped for lack of gdb. A build with nothing to do: 344 ms through
+the tool against 141 ms with plain Cargo (560 against 138 before the caching).
+
+The 32 build directories of the seven repositories that have two or more, 26
+distinct repository-and-commit pairs. The commit each old build directory was
+built from is not recorded, so each tree was checked out at the current HEAD
+of its source directory; both groups start from the same source and lockfile.
+Each tree ran `build` and `test --no-run` in the dev profile. Plain group: one
+empty target per tree. Tool group: one new pool root, no quota. Disk is APFS
+private bytes, deduplicated by device and inode.
+
+| | Bytes |
+| --- | --- |
+| Plain Cargo, 32 targets | 53,525,966,848 |
+| Tool, pool root and 32 target directories | 40,604,049,408 |
+| Difference | 12,921,917,440 = 12.034 GiB |
+
+| Repository | Plain, GiB | Tool, GiB | Saved, GiB |
+| --- | --- | --- | --- |
+| 1 | 18.608 | 11.404 | 7.204 |
+| 2 | 12.656 | 9.711 | 2.944 |
+| 4 | 0.593 | 0.407 | 0.186 |
+| 5 | 12.106 | 12.656 | -0.550 |
+| 6 | 1.560 | 0.748 | 0.812 |
+| 7 | 3.992 | 2.359 | 1.633 |
+| 8 | 0.335 | 0.531 | -0.196 |
+
+Seven pools, one generation each.
+
+- **20 of the 32 trees failed at least one command in both groups.** 12 trees
+  passed both commands in both groups. No tree failed in one group only. Why
+  the 20 fail under plain Cargo was not reported.
+- Counting only the 12 trees that built, and charging their pools in full to
+  the tool: 39,440,109,568 against 26,748,260,352 bytes, 11.820 GiB saved.
+- 11 of the tool's 64 invocations fell back, all with "the build failed
+  outside local code".
+- One tree behaved differently: plain Cargo failed `build` and passed
+  `test --no-run`; the tool exited at the lockfile check for both, without a
+  report.
+- Test subsets equal to plain Cargo in repositories 1, 2 and 4. The check in
+  repository 5 hit "No space left on device" on the host volume and the run
+  stopped there; repositories 6, 7 and 8 were not checked.
+- The tool's own count (`managed_bytes`, allocated blocks) was 48,097,210,368
+  bytes, 7.5 GB above the APFS figure for the same files. Not explained.
+
+### What it shows
+
+- **The gate is not decided by this run.** The total is 35 MiB above 12 GiB,
+  but most of the trees did not build, so the figure compares partial output
+  with partial output. The measurement the gate asks for is of builds that
+  succeed.
+- **Two repositories took more disk through the tool.** Not explained. A
+  fallback after a failed writer builds everything a second time in the
+  private directory, which is one candidate.
+- **A defect:** with a lockfile that Cargo would have to update, the tool
+  exited instead of leaving the command to plain Cargo. Fixed; it is now a
+  fallback, and a check covers it.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

@@ -66,7 +66,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 66 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 67 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -77,8 +77,8 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 66 of 66 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit da3c3e8, two skipped for lack of gdb; the caching of `cargo metadata` has not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 67 of 67 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit 019495f, two skipped for lack of gdb; the fallback for an outdated lockfile has not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -90,7 +90,8 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 
 - Power loss, and a writer killed while sealing.
 - More than one project sharing a machine-wide pool under a quota.
-- The 12 GiB acceptance figure on the measured workload.
+- The 12 GiB acceptance figure on the measured workload: a first run gave
+  12.034 GiB, but 20 of its 32 trees did not build under either tool.
 
 ## Known limits
 
@@ -111,8 +112,7 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - The generated debugger files map the standard library only if its source
   is installed (`rust-src`).
 - A build with nothing to do takes longer than with plain Cargo: 422 ms more
-  on the host before `cargo metadata` was cached, about 140 ms more on Linux
-  after.
+  on the host before `cargo metadata` was cached, 203 ms more after.
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until

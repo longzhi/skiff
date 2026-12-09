@@ -405,6 +405,13 @@ def main():
     last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
     check(proc.returncode == 0 and last["role"] == "private" and "reason" in last,
           "and a fallback is logged with its reason", [proc.stderr, last])
+
+    manifest = trees[1] / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('version="0.1.0"', 'version="0.2.0"', 1))
+    row = pool_run(pool, trees[1], "run")
+    check(row["exit"] == 0 and row.get("role") == "private" and row["stdout"].strip() == "45"
+          and "--locked" in row.get("reason", ""),
+          "a lockfile that Cargo has to update is left to plain Cargo", row)
     print("all checks passed in " + str(root))
 
 

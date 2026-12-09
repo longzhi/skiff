@@ -244,9 +244,15 @@ def metadata(cargo, cargo_version, host, project, workspace, cache):
     files += [str(home / "config.toml"), str(home / "config"),
               str(workspace / "Cargo.toml"), str(workspace / "Cargo.lock")]
     before = state(files)
-    meta = json.loads(subprocess.check_output(
+    found = subprocess.run(
         [cargo, "metadata", "--locked", "--format-version=1",
-         "--filter-platform", host], cwd=project, text=True))
+         "--filter-platform", host], cwd=project, text=True, capture_output=True)
+    if found.returncode:
+        # Typically a lockfile that Cargo would have to update. Plain Cargo
+        # decides what to do about that, with the arguments as given.
+        raise Unsupported("cargo metadata --locked failed: "
+                          + (found.stderr.strip().splitlines() or ["no message"])[0])
+    meta = json.loads(found.stdout)
     manifests = [p["manifest_path"] for p in meta["packages"] if p["source"] is None]
     seen = dict(before, **state(manifests))
     if before == state(files):  # nothing changed while Cargo was reading
