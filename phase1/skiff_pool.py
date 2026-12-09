@@ -51,10 +51,10 @@ import uuid
 
 LAYOUT_FLAG = "build-dir-new-layout"
 TRIM_FLAG = "trim-paths"
-TRIM_POLICY = 'profile.dev.trim-paths="all"'
+TRIM_POLICY = 'profile.%s.trim-paths="all"'
 POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
-PRIVATE_ONLY_ARGS = ("--release", "-r", "--profile", "--target", "--target-dir",
-                     "--config", "--manifest-path", "--message-format", "-Z")
+PRIVATE_ONLY_ARGS = ("--target-dir", "--config", "--manifest-path",
+                     "--message-format", "-Z")
 
 
 class Unsupported(Exception):
@@ -144,14 +144,42 @@ def managed_bytes(root):
 # ---------------------------------------------------------------- inputs
 
 def split_command(command):
+    """Return (command, profile, the profile's directory name, targets named
+    on the command line)."""
     command = list(command) or ["build"]
     if command[0] not in POOLED:
         raise Unsupported("subcommand not pooled: " + command[0])
     own = command[1:command.index("--")] if "--" in command else command[1:]
+    profile, targets, expect = "dev", [], None
     for arg in own:
-        if arg.startswith(PRIVATE_ONLY_ARGS):
+        if expect:
+            value, expect = (expect, arg), None
+        elif arg in ("--profile", "--target"):
+            expect = arg
+            continue
+        elif arg.startswith(("--profile=", "--target=")):
+            value = tuple(arg.split("=", 1))
+        elif arg in ("--release", "-r"):
+            value = ("--profile", "release")
+        elif arg.startswith(PRIVATE_ONLY_ARGS):
             raise Unsupported("argument not pooled: " + arg)
-    return command
+        else:
+            continue
+        if value[0] == "--profile":
+            profile = value[1]
+        else:
+            targets.append(value[1])
+    if profile in ("test", "bench") or not profile.replace("-", "").replace("_", "").isalnum():
+        raise Unsupported("profile not pooled: " + profile)
+    check_targets(targets)
+    return command, profile, {"dev": "debug"}.get(profile, profile), targets
+
+
+def check_targets(targets):
+    for target in targets:
+        if not target.replace("-", "").replace("_", "").replace(".", "").isalnum() \
+                or target.endswith(".json") or target == "host-tuple":
+            raise Unsupported("target not pooled: " + target)
 
 
 def trim_flags(cargo, cargo_version, root):
@@ -174,7 +202,7 @@ def trim_flags(cargo, cargo_version, root):
         env = {k: v for k, v in os.environ.items() if not k.startswith("CARGO_BUILD_")}
         for extra in ([], ["-Z" + TRIM_FLAG]):
             proc = subprocess.run(
-                [cargo, *extra, "check", "--offline", "-v", "--config", TRIM_POLICY],
+                [cargo, *extra, "check", "--offline", "-v", "--config", TRIM_POLICY % "dev"],
                 cwd=tmp, capture_output=True, text=True,
                 env=dict(env, CARGO_TARGET_DIR=str(tmp / ("target-%d" % len(extra)))))
             if proc.returncode == 0 and "--remap-path-prefix" in proc.stderr:
@@ -214,7 +242,7 @@ def toolchain(cargo, cargo_version, root):
     return facts
 
 
-def metadata(cargo, cargo_version, host, project, workspace, cache):
+def metadata(cargo, cargo_version, host, targets, project, workspace, cache):
     """`cargo metadata` for the project, kept in the worktree's private
     directory for as long as nothing it was computed from has changed: the
     lockfile, the manifests of all local packages, Cargo's configuration
@@ -230,12 +258,12 @@ def metadata(cargo, cargo_version, host, project, workspace, cache):
         return seen
 
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    fixed = [cargo_version, host, {k: v for k, v in sorted(os.environ.items())
+    fixed = [cargo_version, host, targets, {k: v for k, v in sorted(os.environ.items())
                                    if k.startswith(("CARGO_", "RUSTUP_"))}]
     try:
         kept = json.loads(cache.read_text())
         if kept["fixed"] == fixed and kept["files"] == state(kept["files"]):
-            return kept["meta"]
+            return kept["meta"], kept["targets"]
     except (FileNotFoundError, ValueError, KeyError):
         pass
     files = [str(Path(directory) / ".cargo" / name)
@@ -244,9 +272,17 @@ def metadata(cargo, cargo_version, host, project, workspace, cache):
     files += [str(home / "config.toml"), str(home / "config"),
               str(workspace / "Cargo.toml"), str(workspace / "Cargo.lock")]
     before = state(files)
+    if not targets:  # then Cargo's configuration may name some
+        asked = subprocess.run(
+            [cargo, "-Zunstable-options", "config", "get", "--format", "json-value",
+             "build.target"], cwd=project, text=True, capture_output=True)
+        if asked.returncode == 0:
+            value = json.loads(asked.stdout)
+            targets = [value] if isinstance(value, str) else list(value)
     found = subprocess.run(
         [cargo, "metadata", "--locked", "--format-version=1",
-         "--filter-platform", host], cwd=project, text=True, capture_output=True)
+         *(arg for platform in [host, *targets] for arg in ("--filter-platform", platform))],
+        cwd=project, text=True, capture_output=True)
     if found.returncode:
         # Typically a lockfile that Cargo would have to update. Plain Cargo
         # decides what to do about that, with the arguments as given.
@@ -257,12 +293,13 @@ def metadata(cargo, cargo_version, host, project, workspace, cache):
     seen = dict(before, **state(manifests))
     if before == state(files):  # nothing changed while Cargo was reading
         tmp = cache.with_name(".%s-%s" % (cache.name, uuid.uuid4().hex))
-        tmp.write_text(json.dumps({"fixed": fixed, "files": seen, "meta": meta}))
+        tmp.write_text(json.dumps({"fixed": fixed, "files": seen, "meta": meta,
+                                   "targets": targets}))
         os.replace(tmp, cache)
-    return meta
+    return meta, targets
 
 
-def inputs(cargo, project, workspace, debug_deps, root):
+def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=()):
     """Return (key, external package ids -> names, extra cargo flags, policy,
     package names -> their directory in the pool).
 
@@ -288,7 +325,9 @@ def inputs(cargo, project, workspace, debug_deps, root):
                 if line.startswith("host: "))
     tree = tree_dir(root, workspace)
     tree.mkdir(parents=True, exist_ok=True)
-    meta = metadata(cargo, cargo_version, host, project, workspace, tree / "metadata.json")
+    meta, targets = metadata(cargo, cargo_version, host, list(targets), project, workspace,
+                             tree / "metadata.json")
+    check_targets(targets)
     local = {p["name"] for p in meta["packages"] if p["source"] is None}
     # An external package that shares a name with a local one stays private:
     # the layout keys directories by name, and local code must never be pooled.
@@ -298,7 +337,7 @@ def inputs(cargo, project, workspace, debug_deps, root):
     trim = trim_flags(cargo, cargo_version, root)
     if trim is not None:
         flags += trim
-        policy.append(TRIM_POLICY)
+        policy.append(TRIM_POLICY % profile)
     else:
         log("this Cargo cannot trim paths; artifacts will embed build paths")
     wanted = set(filter(None, debug_deps.split(",")))
@@ -308,8 +347,8 @@ def inputs(cargo, project, workspace, debug_deps, root):
                          + ", ".join(sorted(unknown)))
     # Full debug info for the packages asked for, whatever level the project
     # uses for itself: the point of asking is to inspect values in them.
-    policy += ["profile.dev.package.%s.debug=%s" % (
-                   name, str("all" in wanted or name in wanted).lower())
+    policy += ["profile.%s.package.%s.debug=%s" % (
+                   profile, name, str("all" in wanted or name in wanted).lower())
                for name in sorted(set(packages.values()))]
     common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
                             capture_output=True, text=True).stdout.strip()
@@ -364,7 +403,8 @@ def inputs(cargo, project, workspace, debug_deps, root):
                 json.dumps(ident).encode()).hexdigest()[:16]
             moving.append(dirs[name])
     variant = hashlib.sha256(json.dumps(moving).encode()).hexdigest()[:8] if moving else ""
-    return key, packages, flags, policy, dirs, variant, facts, Path(meta["target_directory"])
+    return (key, packages, flags, policy, dirs, variant, facts,
+            Path(meta["target_directory"]), targets)
 
 
 def debugger_files(tree, workspace, facts):
@@ -412,7 +452,8 @@ def repair_views(root, key_id, pool):
     if nobody holds that generation's lease any more: the writer has
     published and moved on, or died."""
     free = {}
-    for link in root.glob("private/*/views/%s*/debug/build/*" % key_id):
+    for link in [*root.glob("private/*/views/%s*/*/build/*" % key_id),
+                 *root.glob("private/*/views/%s*/*/*/build/*" % key_id)]:
         if not link.is_symlink():
             continue
         dest = Path(os.readlink(link))
@@ -434,18 +475,23 @@ def relink(link, dest):
     os.replace(tmp, link)
 
 
-def point_view(view, dirs, units, create):
-    layout = view / "debug" / "build"
-    layout.mkdir(parents=True, exist_ok=True)
-    for name, directory in dirs.items():
-        dest = units / directory
-        if create:
-            dest.mkdir(exist_ok=True)
-        link = layout / name
-        if link.exists() and not link.is_symlink():
-            raise Unsupported("unexpected directory in private build view")
-        if not link.is_symlink() or os.readlink(link) != str(dest):
-            relink(link, dest)
+def point_view(view, slots, dirs, units, create):
+    """Link the directories Cargo will use for external packages into the
+    pool. A slot is where Cargo keeps one kind of build: PROFILE for the
+    host, TARGET/PROFILE for another target. All slots share a package's
+    pool directory; Cargo's unit hash keeps their units apart."""
+    for slot in slots:
+        layout = view / slot / "build"
+        layout.mkdir(parents=True, exist_ok=True)
+        for name, directory in dirs.items():
+            dest = units / directory
+            if create:
+                dest.mkdir(exist_ok=True)
+            link = layout / name
+            if link.exists() and not link.is_symlink():
+                raise Unsupported("unexpected directory in private build view")
+            if not link.is_symlink() or os.readlink(link) != str(dest):
+                relink(link, dest)
 
 
 def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages):
@@ -690,6 +736,7 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
     def drop_incremental(tree):
         with flock(tree / "build.lock", blocking=False) as idle:
             caches = [*tree.glob("views/*/*/incremental"),
+                      *tree.glob("views/*/*/*/incremental"),
                       *tree.glob("fallback/*/incremental")] if idle else []
             for cache in caches:
                 remove_tree(cache)
@@ -719,15 +766,19 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
         for child in tree.iterdir():
             if child.name != "views":
                 discard(child)
-        for view in tree.glob("views/*"):
-            for keep, children in (("debug", view.iterdir()),
-                                   ("build", (view / "debug").glob("*"))):
-                for child in children:
-                    if child.name != keep:
-                        discard(child)
-            for child in (view / "debug" / "build").glob("*"):
-                if not child.is_symlink():
+        def prune(directory):
+            for child in directory.iterdir():
+                if child.is_symlink() and directory.name == "build":
+                    continue
+                if directory.name != "build" and child.is_dir() and not child.is_symlink() \
+                        and (child.name == "build" or (child / "build").is_dir()
+                             or any(child.glob("*/build"))):
+                    prune(child)
+                else:
                     discard(child)
+
+        for view in tree.glob("views/*"):
+            prune(view)
 
     def sweep():
         """Drop views of pools that are gone, then private directories that
@@ -831,11 +882,12 @@ def hold(directory, name, shared=False):
 
 def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_deps,
            idle_days):
-    command = split_command(command)
+    command, profile, profile_dir, targets = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
-    key, packages, flags, policy, dirs, variant, facts, target = inputs(
-        cargo, project, workspace, debug_deps, root)
+    key, packages, flags, policy, dirs, variant, facts, target, targets = inputs(
+        cargo, project, workspace, debug_deps, root, profile, targets)
+    slots = [profile_dir, *(name + "/" + profile_dir for name in targets)]
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
     pools = root / "pools"
@@ -847,7 +899,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     report = {"pool": key_id, "target": str(target), "private": str(tree)}
 
     def attempt(units, writer):
-        point_view(view, dirs, units, writer)
+        point_view(view, slots, dirs, units, writer)
         return run_cargo(cargo, flags, policy, command, project, view, target,
                          pool, packages)
 
@@ -887,7 +939,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                 tmp.symlink_to(gen.name, target_is_directory=True)
                 checkpoint("before-switch")
                 os.replace(tmp, pool / "current")
-                point_view(view, dirs, latest, False)
+                point_view(view, slots, dirs, latest, False)
             except BaseException:
                 remove_tree(gen)
                 raise

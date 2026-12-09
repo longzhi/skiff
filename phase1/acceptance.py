@@ -183,7 +183,7 @@ def main():
           "a failing program is not mistaken for a cold pool", row)
     check(generations(pool) == before, "neither case created a generation")
 
-    row = pool_run(pool, trees[0], "build", "--release")
+    row = pool_run(pool, trees[0], "build", "--message-format=short")
     check(row["exit"] == 0 and row["role"] == "private",
           "unsupported arguments fall back to a private build", row)
 
@@ -372,6 +372,43 @@ def main():
           "units stay usable by others after the worktree that compiled them "
           "changes its lockfile", [back, row])
 
+    # Another profile and another target use the same pool.
+    for tree in (trees[2], trees[0]):
+        pool_run(pool, tree, "run")
+    rows = [pool_run(pool, tree, "run", "--release") for tree in (trees[2], trees[0])]
+    check([r["stdout"].strip() for r in rows] == ["42", "43"] and rows[0]["role"] == "writer"
+          and rows[1]["role"] == "reader" and rows[1]["fresh"] == rows[1]["external"] > 0
+          and rows[0]["pool"] == rows[1]["pool"] == plain
+          and (trees[0] / "target" / "release" / "fixture-app").exists(),
+          "the release profile is pooled: one tree builds its units, the other reads them", rows)
+    wasm = "wasm32-unknown-unknown"
+    libdir = subprocess.run(["rustc", "--print", "target-libdir", "--target", wasm],
+                            capture_output=True, text=True).stdout.strip()
+    if not (libdir and Path(libdir).is_dir()):
+        print("skip target %s is not installed: building for another target is not checked" % wasm)
+    else:
+        rows = [pool_run(pool, tree, "build", "--target", wasm) for tree in (trees[2], trees[0])]
+        check(all(r["exit"] == 0 for r in rows) and rows[0]["role"] == "writer"
+              and rows[1]["role"] == "reader" and rows[1]["fresh"] == rows[1]["external"] > 0
+              and rows[1]["pool"] == plain
+              and (trees[0] / "target" / wasm / "debug" / "fixture-app.wasm").exists(),
+              "another target is pooled the same way", rows)
+        write(trees[2], ".cargo/config.toml", '[build]\ntarget = "%s"\n' % wasm)
+        row = pool_run(pool, trees[2], "build")
+        check(row["exit"] == 0 and row["role"] == "reader" and row["fresh"] == row["external"] > 0
+              and row["local"] == row["local_fresh"],
+              "and a target set in Cargo's configuration is the same build", row)
+        (trees[2] / ".cargo" / "config.toml").unlink()
+    rows = [pool_run(pool, tree, "run") for tree in (trees[2], trees[0])]
+    check([r["stdout"].strip() for r in rows] == ["42", "43"]
+          and all(r["role"] == "reader" and r["local"] == r["local_fresh"] for r in rows),
+          "and the dev build for the host is untouched by both", rows)
+    git(root / "source", "worktree", "remove", "--force", str(trees[2]))
+    row = pool_run(pool, trees[0], "run", "--release")
+    check(row["exit"] == 0 and row["role"] == "reader" and row["fresh"] == row["external"]
+          and row["local"] == row["local_fresh"] and len(row["evicted"]) == 1,
+          "release units stay usable after the worktree that compiled them is deleted", row)
+
     # A debugger started somewhere else, with and without the generated file.
     offset(trees[0], 3)
     row = pool_run(pool, trees[0], "build", extra=["--debug-deps", "fixture-ext"])
@@ -414,7 +451,7 @@ def main():
     check(proc.returncode == 0 and '"packages"' in proc.stdout
           and len((pool / "log.jsonl").read_text().splitlines()) == len(lines) + 1,
           "and other subcommands go to the real Cargo untouched", proc.stderr)
-    proc = cargo(trees[0], "build", "--release")
+    proc = cargo(trees[0], "build", "--message-format=short")
     last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
     check(proc.returncode == 0 and last["role"] == "private" and "reason" in last,
           "and a fallback is logged with its reason", [proc.stderr, last])

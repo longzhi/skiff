@@ -43,7 +43,7 @@ phase 1" in `docs/design.md`.
 | A different lockfile is an error | It shares the pool, and the units it has in common |
 | Old generations are kept for ever | A generation that is neither current nor held by a reader is deleted |
 | No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then units of pools nobody is using and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. Private directories of deleted worktrees are always removed |
-| Only `cargo build` | `build`, `check`, `test`, `run`, `clippy` |
+| Only `cargo build` in the dev profile for the host | `build`, `check`, `test`, `run`, `clippy`, in any profile, for the host or another target |
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
 | Artifacts embed the writer's build path | Every pooled build uses Cargo's `trim-paths = "all"` |
@@ -66,7 +66,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 68 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 73 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -77,8 +77,8 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 68 of 68 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit 019495f, two skipped for lack of gdb; the fallback for an outdated lockfile has not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 73 of 73 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit 019495f, two skipped for lack of gdb; everything since (outdated lockfile, lockfile change in the compiling worktree, profiles and targets) has not been run there |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -95,8 +95,10 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 
 ## Known limits
 
-- Dev profile and host platform only. `--release`, `--profile` and `--target`
-  go to the private fallback.
+- `--release`, `--profile NAME` and `--target TRIPLE` are pooled, as is a
+  target set in Cargo's configuration. The `test` and `bench` profiles by
+  name, target specification files and `build-std` are not checked or go to
+  the private fallback.
 - A cold reader shows Cargo's permission error before the pool is extended.
 - A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
   absolute path. Trimming cannot change it.

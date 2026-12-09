@@ -1156,6 +1156,29 @@ fixture (git dependencies, with a version change) passes the new check. Not
 run on the host. The host's 11 fallbacks in the first 12 GiB run have the
 same reason text; whether any had this cause is not known.
 
+## 2026-12-09: other profiles and targets in the pool (Linux)
+
+`--release`, `--profile` and `--target`, and a target set in Cargo's
+configuration, are now pooled. A build for another profile or target uses
+further directories of the same build directory, each linked into the same
+pool directories; Cargo's unit hash keeps the units apart.
+
+Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1`. On the fixture: release in two
+trees, `wasm32-unknown-unknown` in two trees from the command line and from
+the configuration, the dev build for the host untouched, and release units
+still usable after the worktree that compiled them is deleted. On the
+generated project with registry dependencies, single runs:
+
+| Step | Wall | Role | External fresh |
+| --- | --- | --- | --- |
+| Tree 0 `run --release`, no release units yet | 40.2 s | writer | 0 of 130 |
+| Tree 1 `run --release` | 1.3 s | reader | 130 of 130 |
+| Tree 0 `run` and tree 1 `test`, dev | 0.2 s, 0.3 s | reader | all |
+
+The release units added 0.255 GiB to the pool; a plain release target of one
+tree is 0.262 GiB. Output equal to plain Cargo. Another target was not tried
+on this project. Not run on the host.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

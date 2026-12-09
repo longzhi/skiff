@@ -754,7 +754,8 @@ reaches". Each step stops the work for a reassessment if it fails.
 | Condition | How it is judged |
 | --- | --- |
 | Units are shared across lockfiles inside one repository | Two worktrees of one repository with different lockfiles build concurrently; a dependency unit they have in common is compiled once and stored once; program output and test results equal each tree's own plain Cargo build; no E0460 or other error caused by reuse |
-| At least 12 GiB less disk | Measured, not estimated: the 32 build directories of the seven repositories that have two or more are rebuilt in `/tmp` through the tool, `build` and `test --no-run` in the dev profile, against plain Cargo with one target directory each on the same toolchain. If it fails, the method is not changed |
+| Less disk on builds for the host | Measured, not estimated, on the four repositories that are built on the host itself (12 build directories): rebuilt in `/tmp` through the tool, `build` and `test --no-run` in the dev profile, against plain Cargo with one target directory each, on the same toolchain and the same volume, counting only trees that build in both. The figure to reach is set after a first clean measurement; the earlier 12 GiB was estimated over all old build directories, many of which were not built this way |
+| Less disk on the repository built inside Linux | The same comparison for the repository that is an operating system and cannot be built on the host (18 build directories), in its real build environment and with its real commands, which use `--release` and `--target`. First the tool has to be shown to work inside a container |
 | Four worktrees with different edits each get their own result | Passed on the host and on Linux |
 | Debugging intact | Local code debugs as with plain Cargo. From the worktree root nothing is configured; elsewhere the debugger takes a configuration file the tool generates. Stepping into a dependency needs `--debug-deps` first |
 | A week of daily use | Agents build one real repository through the tool for a week, behind a `cargo` forwarder on `PATH`. No wrong result, checked once against plain Cargo during the week; no manual disk cleanup under the quota; the share of fallbacks is reported |
@@ -764,6 +765,13 @@ lockfiles of project A where one adds packages and changes none, and on Linux
 for changed versions and a changed git revision. The four tool changes are in
 since then and passed on the host the same day. See
 `docs/measurements.md`.
+
+The disk condition was split in two on 2026-12-09. The first measurement built
+all 32 directories for the host in the dev profile, and 20 of them failed
+under plain Cargo too: three of the seven repositories are built for other
+targets, the largest of them inside Linux. The two directories of the two
+embedded repositories are left out of the gate for now. `--release`,
+`--profile` and `--target` are pooled since then.
 
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
