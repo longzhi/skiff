@@ -1119,6 +1119,16 @@ built for one of the targets failed with "can't find crate for `core`".
 - Whether repository 5's cross builds ran on the host or in a container is
   not established.
 
+A follow-up looked at the five top-level `debug/` directories of repository 5
+(30,940,205,056 bytes, of which 4,666,523,648 incremental caches). All five
+hold the project's own programs. In one they are macOS arm64 executables
+(5,445,308,416 bytes). In the other four they are Linux AArch64 ELF files,
+in one case in a build directory with no target subdirectory at all. A
+top-level `debug/` with Linux programs is what a build without `--target`
+leaves when Cargo itself runs on Linux, so these four were most likely built
+inside a Linux container or virtual machine with the directory shared from the
+host. The files alone cannot prove it.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
