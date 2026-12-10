@@ -773,6 +773,11 @@ targets, the largest of them inside Linux. The two directories of the two
 embedded repositories are left out of the gate for now. `--release`,
 `--profile` and `--target` are pooled since then.
 
+Measured on the host on 2026-12-10 for the first disk condition, 10 trees:
+11.132 GiB less through sharing alone, 19.309 GiB less with the incremental
+caches of idle trees deleted as well, against 33.402 GiB with plain Cargo.
+The figure to reach has not been set.
+
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
 debugger configuration), then a full acceptance run on the host, then the 12 GiB

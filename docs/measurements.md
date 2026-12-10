@@ -1289,6 +1289,62 @@ two plain targets against 103,292,928 through the tool.
 
 Neither fix has been run on the host or in the container.
 
+## 2026-12-10: incremental caches deleted on the host, and the two fixes checked
+
+Reported by the host operator at commit bb14d6a. macOS as before;
+`acceptance.py` 72 passed, 2 skipped for lack of gdb, none failed.
+
+The pool root and the 10 trees of the clean run, reused. One build in one
+tree with `--incremental-idle-days 0.01`; the other nine trees had been idle
+for more than five hours and lost their incremental caches. APFS private
+bytes, pool root and target directories deduplicated; the plain figures are
+those of the clean run.
+
+| Repository | Plain, GiB | Tool before, GiB | Tool after, GiB | Saved after, GiB |
+| --- | --- | --- | --- | --- |
+| 1 | 18.600 | 11.404 | 6.492 | 12.108 |
+| 2 | 12.649 | 9.711 | 6.759 | 5.890 |
+| 4 | 0.593 | 0.407 | 0.320 | 0.273 |
+| 6 | 1.560 | 0.840 | 0.521 | 1.039 |
+| Total | 33.402 | 22.363 | 14.092 | 19.309 |
+
+What a worktree pays for a deleted cache, one tree of repository 1, single
+runs, all 397 external units fresh each time:
+
+| Build | Wall | Local units fresh |
+| --- | --- | --- |
+| Nothing changed | 1.2 s | 4 of 4 |
+| First edit of a leaf function | 34.1 s | 3 of 4 |
+| Second edit of the same function | 4.5 s | 3 of 4 |
+
+The repository built inside Linux, same two trees and start as before but
+without telling git to trust the directory and without mounting the
+repository's git directory, a new pool volume, a new container per build:
+
+| Build | Seconds | Role | External fresh | Local fresh |
+| --- | --- | --- | --- | --- |
+| Tree 1 | 8.9 | writer | 0 of 42 | 0 of 4 |
+| Tree 2 | 5.1 | reader | 42 of 42 | 0 of 4 |
+| Tree 1, nothing changed | 0.15 | reader | 42 of 42 | 4 of 4 |
+| Tree 2, one local edit | 3.2 | reader | 42 of 42 | 3 of 4 |
+| Tree 1, nothing changed | 0.18 | reader | 42 of 42 | 4 of 4 |
+
+One pool throughout, nothing evicted.
+
+### What it shows
+
+- **Sharing alone saves 11.132 GiB on these 10 trees; with the caches of
+  idle trees deleted as well, 19.309 GiB,** 58% of the plain total.
+- **The price of a deleted cache is one slow build:** 34.1 s for the first
+  edit against 4.5 s for the next, about 30 s once per tree that comes back
+  into use. An unchanged tree rebuilds nothing.
+- **Both container fixes hold:** an unchanged tree stays fresh when trees
+  alternate, and the trees find one pool without help from git.
+- The one `--config` the project's script passes replaces a registry package
+  with a patched copy inside the worktree. That still falls back. Pooling it
+  would share little: most packages depend on the replaced one, and its
+  location differs per worktree.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

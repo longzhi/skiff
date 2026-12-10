@@ -78,7 +78,7 @@ not installed).
 | Where | Result |
 |---|---|
 | Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 74 of 74 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 71 of 73 at commit 6d24836, two skipped for lack of gdb |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 72 of 74 at commit bb14d6a, two skipped for lack of gdb |
 | Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
 
 On a real project on macOS and on a generated project with registry
@@ -105,7 +105,7 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   absolute path. Trimming cannot change it.
 - A worktree whose incremental cache was deleted rebuilds nothing until its
   next edit; that build is then slower once (10.6 s against 3.7 s on one
-  project). Caches are deleted only for worktrees no invocation is using.
+  project, 34.1 s against 4.5 s on a larger one). Caches are deleted only for worktrees no invocation is using.
 - Finished programs stay where plain Cargo puts them, normally `./target`.
   The quota counts those directories, and evicting an idle worktree deletes
   its target directory as `cargo clean` would. A directory without Cargo's
