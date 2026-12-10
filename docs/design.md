@@ -781,6 +781,12 @@ alone is 0.868 GiB short of the 12 GiB first asked for, and with the cleanup
 that daily use will have on it is well past it. The cleanup is paid for with
 one slow build per worktree that comes back into use.
 
+Measured the same day for the second disk condition, the 17 of 18 trees that
+build: 5.602 GiB less through sharing alone and 7.162 GiB less with the
+cleanup, against 12.818 GiB with plain Cargo, in the repository's real
+container with its real commands. All its builds together took 396 s through
+the tool against 721 s.
+
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
 debugger configuration), then a full acceptance run on the host, then the 12 GiB

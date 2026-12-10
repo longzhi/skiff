@@ -1345,6 +1345,73 @@ One pool throughout, nothing evicted.
   would share little: most packages depend on the replaced one, and its
   location differs per worktree.
 
+## 2026-12-10: the repository built inside Linux, all its trees
+
+Reported by the host operator at commit 91f682d. Colima on macOS, the
+repository's own image, Linux on arm64, Cargo and rustc 1.100.1 with
+`RUSTC_BOOTSTRAP=1`. Plain group as the project builds daily: root, one empty
+target per tree. Tool group: the host user, the forwarder, the pool root and
+Cargo's home on named volumes, no quota. A new container per build.
+
+18 trees, 32 commands per group, taken from what each old build directory
+holds: 18 release builds for aarch64 musl, 2 for RISC-V, 1 for ARMv7, 6 for
+wasm, and 5 dev builds for Linux. The dev commands were reconstructed from
+the programs left behind; the original command lines are not recorded.
+
+| | Plain | Tool |
+| --- | --- | --- |
+| Commands that succeeded | 31 of 32 | 31 of 32 |
+| Wall time of all 32 | 720.5 s | 396.2 s |
+
+The one failure is the same compile error in an external package in both
+groups. Through the tool: 19 readers, 11 writers, 2 fallbacks, both the
+RISC-V command with `--config`. No E0460. Ten invocations printed Cargo's
+"Permission denied" or "File exists" before the pool was extended.
+
+Disk for the 17 trees that built completely in both groups, their 30 commands
+replayed into an empty pool. Allocated blocks counted inside the container,
+deduplicated by device and inode, without Cargo's source cache.
+
+| | Bytes | After deleting idle incremental caches |
+| --- | --- | --- |
+| Plain, 17 targets | 13,762,740,224 | |
+| Tool, pool volume | 6,654,251,008 | 4,978,737,152 |
+| of which pools | 2,832,621,568 | 2,832,621,568 |
+| of which private directories | 3,821,604,864 | 2,146,091,008 |
+| Tool, 17 target directories | 1,093,910,528 | 1,093,910,528 |
+| Tool, total | 7,748,161,536 | 6,072,647,680 |
+| Saved | 5.602 GiB | 7.162 GiB |
+
+Programs of three trees behaved like the plain ones at their entry points; no
+full boot and no hardware.
+
+### What it shows
+
+- **5.602 GiB less on 17 trees through sharing, 41% of the plain total;
+  7.162 GiB, 52%, with the caches of idle trees deleted.**
+- **The builds took 45% less wall time in total**, single run of each group.
+- Together with the 10 trees built on the host: 16.7 GiB through sharing and
+  26.5 GiB with the cleanup, on 27 trees. The two measurements count bytes
+  differently (APFS private bytes there, allocated blocks here), so the sum
+  is approximate.
+
+## 2026-12-10: the trial setup on project A
+
+Same report, macOS, stable 1.98.0. `acceptance.py`: 72 passed, 2 skipped.
+A shell without `RUSTC_BOOTSTRAP`, set up as `phase1/TRIAL.md` says.
+
+- `build`, `test --no-run` and `build` again went through the pool without
+  fallback; the third found everything fresh in 2.5 s.
+- `--version`, `metadata` and `fmt --check` were byte-identical to plain
+  Cargo, added no log line and did not receive `RUSTC_BOOTSTRAP`; pooled
+  builds did.
+- Program output byte-identical to plain Cargo; a test subset 18 passed, 0
+  failed in both.
+- Plain Cargo removed three unused patch entries from `Cargo.lock`. The tool
+  left the file alone: it runs Cargo with `--locked`.
+- In the project's workflows one CI step passes `--message-format=json`,
+  which falls back, and a release image is built as root, which would too.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

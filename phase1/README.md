@@ -101,7 +101,10 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   target set in Cargo's configuration. The `test` and `bench` profiles by
   name, target specification files and `build-std` are not checked or go to
   the private fallback.
-- A cold reader shows Cargo's permission error before the pool is extended.
+- A cold reader shows Cargo's "Permission denied" or "File exists" error
+  before the pool is extended.
+- The tool runs Cargo with `--locked` and never changes `Cargo.lock`; plain
+  Cargo sometimes tidies it.
 - A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
   absolute path. Trimming cannot change it.
 - A worktree whose incremental cache was deleted rebuilds nothing until its
