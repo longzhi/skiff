@@ -19,7 +19,8 @@ cargo test
 ```
 
 Every invocation appends one line to `POOL/log.jsonl`: role, fallback reason,
-counts and wall time.
+counts and wall time. `trial_report.py POOL` summarises it. `TRIAL.md` says how
+the week of daily use is set up.
 
 It grew out of `prototype/external-pool/`, which stays as the measured baseline.
 

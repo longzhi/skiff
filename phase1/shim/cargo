@@ -6,6 +6,9 @@ Cargo unchanged.
     SKIFF_POOL_ROOT   the pool root (default ~/.cache/skiff-pool)
     SKIFF_POOL_OFF=1  pass everything to the real Cargo
     SKIFF_REAL_CARGO  the real Cargo (default: the next `cargo` on PATH)
+    SKIFF_POOL_BOOTSTRAP=1  set RUSTC_BOOTSTRAP=1 for the builds that go
+                      through the pool, and for nothing else (a stable
+                      toolchain needs it for the per-unit build layout)
 
 The other SKIFF_POOL_* variables are read by skiff_pool.py. Finished programs
 stay in ./target as with plain Cargo.
@@ -43,6 +46,8 @@ def main():
             or any(arg.startswith(PLAIN_ARGS) for arg in own)):
         os.execvp(cargo, [cargo, *args])
     os.environ.update(CARGO=cargo, SKIFF_POOL_ACTIVE="1")
+    if os.environ.get("SKIFF_POOL_BOOTSTRAP") == "1":
+        os.environ["RUSTC_BOOTSTRAP"] = "1"
     root = os.environ.get("SKIFF_POOL_ROOT") or str(Path.home() / ".cache" / "skiff-pool")
     sys.argv = ["cargo", root, os.getcwd(), "--", *args]
     skiff_pool.main()

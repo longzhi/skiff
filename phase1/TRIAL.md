@@ -1,0 +1,59 @@
+# The week of daily use
+
+The last condition of the phase 1 gate: agents build one real repository
+through the tool for a week. See "The phase 1 gate" in `docs/design.md`.
+
+## Setup
+
+Decided on 2026-12-10: the stable toolchain with `RUSTC_BOOTSTRAP=1` for the
+pooled builds only, no quota on the first day, incremental caches of
+worktrees idle for three days deleted.
+
+In the environment the agents' shells start with:
+
+```bash
+export PATH=/path/to/skiff/phase1/shim:$PATH
+export SKIFF_POOL_BOOTSTRAP=1
+export SKIFF_POOL_INCREMENTAL_IDLE_DAYS=3
+```
+
+The pool root is `~/.cache/skiff-pool` unless `SKIFF_POOL_ROOT` says
+otherwise. It needs to be on the same volume as the worktrees for finished
+programs to be hard links instead of copies. The tool must not run as root.
+
+`cargo build`, `check`, `test`, `run` and `clippy` then go through the pool.
+Everything else, and anything started with `SKIFF_POOL_OFF=1`, is plain
+Cargo.
+
+## After the first day
+
+Measure the pool root and set a quota with room above it:
+
+```bash
+du -sh ~/.cache/skiff-pool
+export SKIFF_POOL_MAX_BYTES=...
+```
+
+## During the week
+
+Once, in one worktree, compare with plain Cargo: run the same tests with
+`SKIFF_POOL_OFF=1 CARGO_TARGET_DIR=/tmp/plain-check cargo test` and through
+the tool, and compare the numbers of tests passed and failed.
+
+## At the end
+
+```bash
+python3 phase1/trial_report.py ~/.cache/skiff-pool 7
+```
+
+What the gate asks for:
+
+- No wrong result: no build or test outcome that differs from plain Cargo.
+- No manual disk cleanup while the quota was set.
+- The share of fallbacks, with their reasons.
+
+## If something goes wrong
+
+`SKIFF_POOL_OFF=1` in the environment turns the tool off without removing
+anything. Deleting the pool root loses nothing but time: every worktree
+rebuilds on its next build.

@@ -776,7 +776,10 @@ embedded repositories are left out of the gate for now. `--release`,
 Measured on the host on 2026-12-10 for the first disk condition, 10 trees:
 11.132 GiB less through sharing alone, 19.309 GiB less with the incremental
 caches of idle trees deleted as well, against 33.402 GiB with plain Cargo.
-The figure to reach has not been set.
+Both figures stand as the result and the condition counts as passed: sharing
+alone is 0.868 GiB short of the 12 GiB first asked for, and with the cleanup
+that daily use will have on it is well past it. The cleanup is paid for with
+one slow build per worktree that comes back into use.
 
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
