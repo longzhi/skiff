@@ -160,8 +160,17 @@ def main():
           "a command that needs new units extends the pool", row)
     check(row["fresh"] == 2 and row["external"] > 2,
           "the extension reuses the units already pooled", row)
+    check("os error" not in row["stderr"] and "extending" in row["stderr"],
+          "and Cargo's error about the read-only pool is not shown", row)
+    row = pool_run(pool, trees[0], "check", "--message-format=json")
+    lines = [json.loads(line) for line in row["stdout"].splitlines()]
+    check(row["exit"] == 0 and row["role"] == "writer"
+          and [m["success"] for m in lines if m["reason"] == "build-finished"] == [True]
+          and sum(m["reason"] == "compiler-artifact" for m in lines) == row["external"] + row["local"]
+          and "os error" not in row["stderr"],
+          "JSON messages asked for are handed on, once, also when the pool is extended", row)
     check(len(generations(pool)) == 1 and generations(pool) != first,
-          "the superseded generation is deleted")
+          "the superseded generations are deleted")
     rows = together(pool, trees[1:], "run")
     check(all(r["role"] == "reader" and r["local"] == r["local_fresh"] == 2 for r in rows),
           "the extension does not rebuild local code in the other trees", rows)

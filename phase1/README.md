@@ -67,7 +67,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 74 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 76 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -78,7 +78,7 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 74 of 74 |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 76 of 76 |
 | macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 72 of 74 at commit bb14d6a, two skipped for lack of gdb |
 | Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
 
@@ -101,8 +101,8 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   target set in Cargo's configuration. The `test` and `bench` profiles by
   name, target specification files and `build-std` are not checked or go to
   the private fallback.
-- A cold reader shows Cargo's "Permission denied" or "File exists" error
-  before the pool is extended.
+- While a build reads the pool, Cargo's own messages are passed on without
+  its progress bar.
 - The tool runs Cargo with `--locked` and never changes `Cargo.lock`; plain
   Cargo sometimes tidies it.
 - A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
@@ -124,7 +124,8 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   new build directory and compiles its local packages again once.
 - Root is refused and gets a plain build: the pool is protected by file
   permissions. In a container, run as an ordinary user.
-- An explicit `--config` on the command line goes to the private fallback.
+- An explicit `--config` on the command line goes to the private fallback, as
+  does a `--message-format` other than the JSON ones.
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until

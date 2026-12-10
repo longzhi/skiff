@@ -52,6 +52,21 @@ What the gate asks for:
 - No manual disk cleanup while the quota was set.
 - The share of fallbacks, with their reasons.
 
+## What to expect
+
+- The first build in a repository fills the pool and takes as long as a
+  plain build. Later worktrees reuse it.
+- "the pool lacks a unit this command needs; extending it" is normal: the
+  command needs dependencies nobody has built yet, and builds them.
+- "private build (...)" means this command was built by plain Cargo without
+  sharing. The result is the same; the reason is in the message and the log.
+- `Cargo.lock` is never changed by a pooled build. If a dependency change
+  needs a new lockfile, the build falls back to plain Cargo, which updates it.
+- A worktree not built for three days loses its incremental cache; its next
+  edit builds slower once.
+- Scripts that call Cargo by its full path, an IDE with its own Cargo
+  setting, and anything running as root are not pooled.
+
 ## If something goes wrong
 
 `SKIFF_POOL_OFF=1` in the environment turns the tool off without removing

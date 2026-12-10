@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -53,8 +54,7 @@ LAYOUT_FLAG = "build-dir-new-layout"
 TRIM_FLAG = "trim-paths"
 TRIM_POLICY = 'profile.%s.trim-paths="all"'
 POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
-PRIVATE_ONLY_ARGS = ("--target-dir", "--config", "--manifest-path",
-                     "--message-format", "-Z")
+PRIVATE_ONLY_ARGS = ("--target-dir", "--config", "--manifest-path", "-Z")
 
 
 class Unsupported(Exception):
@@ -144,20 +144,22 @@ def managed_bytes(root):
 # ---------------------------------------------------------------- inputs
 
 def split_command(command):
-    """Return (command, profile, the profile's directory name, targets named
-    on the command line)."""
+    """Return (command without --message-format, profile, the profile's
+    directory name, targets named on the command line, the JSON message
+    format the caller asked for or None)."""
     command = list(command) or ["build"]
     if command[0] not in POOLED:
         raise Unsupported("subcommand not pooled: " + command[0])
     own = command[1:command.index("--")] if "--" in command else command[1:]
-    profile, targets, expect = "dev", [], None
+    profile, targets, expect, fmt, kept = "dev", [], None, None, [command[0]]
     for arg in own:
+        kept.append(arg)
         if expect:
             value, expect = (expect, arg), None
-        elif arg in ("--profile", "--target"):
+        elif arg in ("--profile", "--target", "--message-format"):
             expect = arg
             continue
-        elif arg.startswith(("--profile=", "--target=")):
+        elif arg.startswith(("--profile=", "--target=", "--message-format=")):
             value = tuple(arg.split("=", 1))
         elif arg in ("--release", "-r"):
             value = ("--profile", "release")
@@ -167,12 +169,20 @@ def split_command(command):
             continue
         if value[0] == "--profile":
             profile = value[1]
-        else:
+        elif value[0] == "--target":
             targets.append(value[1])
+        else:
+            # The tool reads Cargo's JSON messages itself, so it can hand
+            # them on; the formats for people it cannot reproduce.
+            if not value[1].startswith("json"):
+                raise Unsupported("argument not pooled: --message-format=" + value[1])
+            fmt = value[1]
+            del kept[-2 if kept[-2] == "--message-format" else -1:]
     if profile in ("test", "bench") or not profile.replace("-", "").replace("_", "").isalnum():
         raise Unsupported("profile not pooled: " + profile)
     check_targets(targets)
-    return command, profile, {"dev": "debug"}.get(profile, profile), targets
+    kept += command[command.index("--"):] if "--" in command else []
+    return kept, profile, {"dev": "debug"}.get(profile, profile), targets, fmt
 
 
 def check_targets(targets):
@@ -513,15 +523,40 @@ def point_view(view, slots, dirs, units, create):
                 relink(link, dest)
 
 
-def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages):
-    """Run the command. Return a dict with what Cargo reported."""
+def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages,
+              fmt=None, tentative=False):
+    """Run the command. Return a dict with what Cargo reported.
+
+    fmt is the JSON message format the caller asked for: Cargo's messages
+    then go to standard output as they are instead of being shown as text.
+    A tentative run is a reader's: if it ends because the pool lacks a unit,
+    a writer repeats it, so Cargo's own error about the read-only pool and
+    the JSON messages of the unfinished build are held back and dropped."""
     # Arguments, not environment variables: a Cargo that the tests or the
     # program start must not inherit these directories.
-    cmd = [cargo, *flags, command[0], "--locked", "--message-format=json",
+    cmd = [cargo, *flags, command[0], "--locked", "--message-format=" + (fmt or "json"),
            "--target-dir", str(target),
            "--config", "build.build-dir=" + json.dumps(str(view)),
            *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
+    env, held, pending = dict(os.environ), [], [] if tentative and fmt else None
+    if tentative and sys.stderr.isatty():
+        env.setdefault("CARGO_TERM_COLOR", "always")
+
+    def errors(stream):
+        for line in stream:
+            if held or line.startswith("error"):
+                held.append(line)
+            else:
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+    def emit(line):
+        if pending is None:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        else:
+            pending.append(line)
     seen = fresh = local = local_fresh = 0
 
     def unit_of(path):
@@ -533,8 +568,12 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
         parts = path.relative_to(pool).parts  # generation, "units", dir, hash, ...
         return "/".join(parts[2:4]) if len(parts) > 3 and parts[1] == "units" else None
     complete, finished, local_error, misplaced = set(), None, False, False
-    with subprocess.Popen(cmd, cwd=project, stdout=subprocess.PIPE,
+    with subprocess.Popen(cmd, cwd=project, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE if tentative else None,
                           text=True, errors="replace") as proc:
+        reader = threading.Thread(target=errors, args=(proc.stderr,)) if tentative else None
+        if reader:
+            reader.start()
         for line in proc.stdout:
             msg = None
             if line.startswith('{"reason":'):
@@ -548,12 +587,19 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
                 continue
             reason = msg["reason"]
             shared = msg.get("package_id") in packages
+            if fmt:
+                emit(line)
             if reason == "compiler-message":
-                sys.stderr.write(msg["message"].get("rendered") or "")
+                if not fmt:
+                    sys.stderr.write(msg["message"].get("rendered") or "")
                 if msg["message"].get("level") == "error" and not shared:
                     local_error = True
             elif reason == "build-finished":
                 finished = msg["success"]
+                if pending is not None and (finished or local_error):
+                    sys.stdout.write("".join(pending))  # this run is the final one
+                    sys.stdout.flush()
+                    pending = None
             elif reason == "build-script-executed":
                 unit = unit_of(msg["out_dir"])
                 if shared and unit:
@@ -573,6 +619,10 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
                     local += 1
                     local_fresh += int(msg["fresh"])
         code = proc.wait()
+        if reader:
+            reader.join()
+    if finished or local_error:  # otherwise a writer repeats the command
+        sys.stderr.write("".join(held))
     return {"code": code, "built": finished, "local_error": local_error,
             "misplaced": misplaced, "external": seen, "fresh": fresh,
             "local": local, "local_fresh": local_fresh,
@@ -915,7 +965,7 @@ def hold(directory, name, shared=False):
 
 def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_deps,
            idle_days, missing_days=1.0):
-    command, profile, profile_dir, targets = split_command(command)
+    command, profile, profile_dir, targets, fmt = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
     key, packages, flags, policy, dirs, variant, facts, target, targets = inputs(
@@ -934,7 +984,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     def attempt(units, writer):
         point_view(view, slots, dirs, units, writer)
         return run_cargo(cargo, flags, policy, command, project, view, target,
-                         pool, packages)
+                         pool, packages, fmt, not writer)
 
     def finish(result, role, gen):
         report.update(role=role, generation=gen.name, code=result["code"],

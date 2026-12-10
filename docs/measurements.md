@@ -1412,6 +1412,11 @@ A shell without `RUSTC_BOOTSTRAP`, set up as `phase1/TRIAL.md` says.
 - In the project's workflows one CI step passes `--message-format=json`,
   which falls back, and a release image is built as root, which would too.
 
+A follow-up on Linux, not run on the host: while a build reads the pool,
+Cargo's error about the read-only pool is held back and dropped if a writer
+then repeats the command, and `--message-format=json` (and its variants) is
+handed on instead of falling back.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |
