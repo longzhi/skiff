@@ -42,7 +42,7 @@ phase 1" in `docs/design.md`.
 | A reader fails on a unit the pool lacks | The pool is extended: a new generation is seeded with hard links to the existing units, the command adds the missing ones, and `current` switches to it |
 | A different lockfile is an error | It shares the pool, and the units it has in common |
 | Old generations are kept for ever | A generation that is neither current nor held by a reader is deleted |
-| No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then units of pools nobody is using and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. Private directories of deleted worktrees are always removed |
+| No quota | `--max-bytes` covers the whole pool root. Idle worktrees first lose their incremental caches, then units of pools nobody is using and idle private directories are evicted, least recently used first. `--incremental-idle-days` deletes those caches by age. The private directory of a worktree that cannot be found is emptied a day after its last build (`--missing-days`), or first under a quota |
 | Only `cargo build` in the dev profile for the host | `build`, `check`, `test`, `run`, `clippy`, in any profile, for the host or another target |
 | Unsupported input is an error | Plain Cargo runs in a private build directory instead |
 | A failed build discards the generation | Units that Cargo reported complete are kept |
@@ -66,7 +66,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 73 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 74 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -77,8 +77,9 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 73 of 73 |
-| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 64 of 66 at commit 019495f, two skipped for lack of gdb; everything since (outdated lockfile, lockfile change in the compiling worktree, profiles and targets) has not been run there |
+| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 74 of 74 |
+| macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 71 of 73 at commit 6d24836, two skipped for lack of gdb |
+| Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
 
 On a real project on macOS and on a generated project with registry
 dependencies on Linux: cold, warm and extended pool, no local rebuild in other
@@ -117,6 +118,9 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   on the host before `cargo metadata` was cached, 203 ms more after.
 - When a git dependency changes revision in a worktree, that worktree gets a
   new build directory and compiles its local packages again once.
+- Root is refused and gets a plain build: the pool is protected by file
+  permissions. In a container, run as an ordinary user.
+- An explicit `--config` on the command line goes to the private fallback.
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until

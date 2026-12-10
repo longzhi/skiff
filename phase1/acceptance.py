@@ -299,12 +299,16 @@ def main():
     gone = Path(row["private"])
     git(root / "source", "worktree", "remove", "--force", str(trees[3]))
     row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row["evicted"] == [] and (gone / "project").exists(),
+          "a worktree that cannot be found keeps its private directory for a day: "
+          "a container sees only its own worktree", row)
+    row = pool_run(pool, trees[0], "run", extra=["--missing-days", "0"])
     kept = [p for p in gone.rglob("*") if p.is_symlink()]
     check(row["exit"] == 0 and row["evicted"] == ["private/" + gone.name]
           and not (gone / "debugger").exists() and kept and all(p.exists() for p in kept)
           and not [p for p in gone.rglob("*") if p.is_file() and p.name != "build.lock"
                    and not p.is_symlink() and gone / "views" not in p.parents],
-          "the private directory of a deleted worktree is emptied without a quota, "
+          "past that age its private directory is emptied without a quota, "
           "keeping only the links into the pool", row)
     row = pool_run(pool, trees[0], "run")
     check(row["evicted"] == [], "and it is not reported again", row)
@@ -404,7 +408,7 @@ def main():
           and all(r["role"] == "reader" and r["local"] == r["local_fresh"] for r in rows),
           "and the dev build for the host is untouched by both", rows)
     git(root / "source", "worktree", "remove", "--force", str(trees[2]))
-    row = pool_run(pool, trees[0], "run", "--release")
+    row = pool_run(pool, trees[0], "run", "--release", extra=["--missing-days", "0"])
     check(row["exit"] == 0 and row["role"] == "reader" and row["fresh"] == row["external"]
           and row["local"] == row["local_fresh"] and len(row["evicted"]) == 1,
           "release units stay usable after the worktree that compiled them is deleted", row)

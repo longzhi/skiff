@@ -1212,6 +1212,83 @@ registry downloads of one build are not kept for the next.
 - A pool on virtiofs made the fixture run 2.4 times slower than on the
   container's file system. One run each; the cause was not separated.
 
+## 2026-12-10: disk on the builds for the host, clean run
+
+Reported by the host operator at commit 6d24836. macOS on arm64, stable Cargo
+and rustc 1.98.0 with `RUSTC_BOOTSTRAP=1`, ordinary user. `acceptance.py`: 71
+passed, 2 skipped for lack of gdb, none failed.
+
+Repositories 1, 2, 4 and 6 have 10 of the 12 trees that built in the first
+run; the other two belong to repositories 7 and 8. Each of the 10 trees ran
+`build` and `test --no-run` in the dev profile. Plain group: one empty target
+each. Tool group: one pool root, no quota. Both on one APFS volume. APFS
+private bytes, deduplicated by device and inode.
+
+| Repository | Trees | Plain, GiB | Tool, GiB | Saved, GiB |
+| --- | --- | --- | --- | --- |
+| 1 | 3 | 18.600 | 11.404 | 7.195 |
+| 2 | 2 | 12.649 | 9.711 | 2.938 |
+| 4 | 2 | 0.593 | 0.407 | 0.186 |
+| 6 | 3 | 1.560 | 0.748 | 0.813 |
+| Total | 10 | 33.402 | 22.270 | 11.132 |
+
+All 40 commands exited 0. No fallback. A test subset in one tree per
+repository gave the same result as plain Cargo. In repository 1 the second
+and third tree found all 397 external units of `build` and all 398 of
+`test --no-run` in the pool.
+
+### What it shows
+
+- **11.132 GiB less on 10 trees, one third of the plain total**, with every
+  build succeeding in both groups.
+- **Incremental caches are now most of what is left in the largest
+  repository:** 9,394,647,040 of repository 1's 11.404 GiB through the tool,
+  the same as with plain Cargo. No quota or age limit was set in this run, so
+  the tool deleted none.
+
+## 2026-12-10: the repository built inside Linux, two trees through the tool
+
+Same report. Colima, the repository's own image, Linux on arm64, Cargo and
+rustc 1.100.1 with `RUSTC_BOOTSTRAP=1`. Changes to the daily start: the
+container runs as the host user instead of root, with a writable home; the
+pool root and Cargo's home are named volumes owned by that user; the forwarder
+is first on `PATH`. A new container per build, as usual. Two trees with
+different lockfiles, the project's own release command for a musl target with
+two packages selected. Single runs.
+
+| Build | Wall | Role | External fresh | Local fresh |
+| --- | --- | --- | --- | --- |
+| Plain, tree 1 | 12.6 s | | | |
+| Plain, tree 2 | 12.8 s | | | |
+| Tool, tree 1 | 14.9 s | writer | 0 of 42 | 0 of 4 |
+| Tool, tree 2 | 5.6 s | reader | 42 of 42 | 0 of 4 |
+| Tool, tree 1 again, nothing changed | 5.4 s | reader | 42 of 42 | 0 of 4 |
+| Tool, tree 2 after one local edit | 6.7 s | reader | 42 of 42 | 0 of 4 |
+
+All builds exited 0, one pool, no fallback, no permission error, no complaint
+about the pool and the worktree being on different file systems. The programs
+were where the project expects them and behaved like the plain ones in the
+checks made (no full boot). Disk, allocated blocks: 183,726,080 bytes for the
+two plain targets against 103,292,928 through the tool.
+
+### What it shows
+
+- **The route works for this repository:** an ordinary user in the container,
+  the pool on a volume, the real release cross build, units shared across two
+  lockfiles.
+- **A defect:** the tree that had changed nothing recompiled all its local
+  packages. Each container mounts only its own worktree; the tool took the
+  other worktree for deleted and emptied its private directory. Fixed: a
+  worktree that cannot be found keeps its private directory for a day
+  (`--missing-days`), and goes first only under a quota.
+- **A second defect:** the two trees only shared a pool after git was told to
+  trust the directory and the repository's own git directory was mounted too.
+  The tool now reads the repository from the files git leaves in the
+  worktree and no longer runs git.
+- The project's script passes `--config` in one branch; that still falls back.
+
+Neither fix has been run on the host or in the container.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

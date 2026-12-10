@@ -299,6 +299,27 @@ def metadata(cargo, cargo_version, host, targets, project, workspace, cache):
     return meta, targets
 
 
+def repository_of(workspace):
+    """The directory all worktrees of the workspace's repository have in
+    common, read from the files git leaves in the worktree: the repository
+    itself may not be visible, as in a container that mounts one worktree.
+    Outside git, the workspace."""
+    for directory in (workspace, *workspace.parents):
+        marker = directory / ".git"
+        if marker.is_dir():
+            return marker
+        if marker.is_file():
+            text = marker.read_text().strip()
+            if text.startswith("gitdir:"):
+                gitdir = Path(text.split(":", 1)[1].strip())
+                gitdir = gitdir if gitdir.is_absolute() else directory / gitdir
+                parts = gitdir.parts
+                if "worktrees" in parts[:-1]:  # .../.git/worktrees/NAME
+                    return Path(*parts[:len(parts) - 2])
+                return gitdir
+    return workspace
+
+
 def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=()):
     """Return (key, external package ids -> names, extra cargo flags, policy,
     package names -> their directory in the pool).
@@ -350,9 +371,7 @@ def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=(
     policy += ["profile.%s.package.%s.debug=%s" % (
                    profile, name, str("all" in wanted or name in wanted).lower())
                for name in sorted(set(packages.values()))]
-    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=project,
-                            capture_output=True, text=True).stdout.strip()
-    repository = (project / common).resolve() if common else Path(meta["workspace_root"])
+    repository = repository_of(Path(meta["workspace_root"]))
     key = {
         "format": 6,
         "cargo": cargo_version,
@@ -719,9 +738,12 @@ def stamp(path):
         return 0
 
 
-def enforce_quota(root, max_bytes, idle_days=None, since=0):
-    """Delete the private directories of worktrees that no longer exist, and
-    the incremental caches of worktrees idle for more than idle_days.
+def enforce_quota(root, max_bytes, idle_days=None, since=0, missing_days=1.0):
+    """Delete the private directories of worktrees that cannot be found and
+    were last built more than missing_days ago, and the incremental caches
+    of worktrees idle for more than idle_days. A worktree that cannot be
+    found is not necessarily deleted: a container sees only the worktree it
+    was started for. Under a quota the ones not found go first.
     Then, until the pool root and the target directories of the worktrees
     built through it are under quota together, evict what is idle, least
     recently used first, in two rounds: the incremental caches of worktrees,
@@ -798,12 +820,17 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
         return [p for p in parent.iterdir()
                 if p.is_dir() and not p.name.startswith(".")] if parent.is_dir() else []
 
+    missing = []
     for tree in entries("private"):
         try:
             gone = not Path((tree / "project").read_text()).is_dir()
         except FileNotFoundError:
             continue  # being set up by another invocation
         if gone:
+            missing.append(tree)
+    missing.sort(key=lambda p: stamp(p / "project"))
+    for tree in missing:
+        if time.time() - stamp(tree / "project") / 1e9 > missing_days * 86400:
             evict(tree, "build.lock")
     trees = sorted((p for p in entries("private") if (p / "project").exists()),
                    key=lambda p: stamp(p / "project"))
@@ -812,6 +839,12 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0):
             if time.time() - stamp(tree / "project") / 1e9 > idle_days * 86400:
                 drop_incremental(tree)
     if max_bytes:
+        for tree in missing:
+            if managed_bytes(root) <= max_bytes:
+                break
+            if (tree / "project").exists():
+                evict(tree, "build.lock")
+        trees = [p for p in trees if (p / "project").exists()]
         for tree in trees:
             if managed_bytes(root) <= max_bytes:
                 break
@@ -881,7 +914,7 @@ def hold(directory, name, shared=False):
 # -------------------------------------------------------------------- main
 
 def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_deps,
-           idle_days):
+           idle_days, missing_days=1.0):
     command, profile, profile_dir, targets = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
@@ -998,7 +1031,8 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                     collect(pool)
             repair_views(root, key_id, pool)
             using.close()  # eviction needs pools that nobody is using
-            report["evicted"] = enforce_quota(root, max_bytes, idle_days, started)
+            report["evicted"] = enforce_quota(root, max_bytes, idle_days, started,
+                                              missing_days)
 
 
 def private(root, project, workspace, cargo, command):
@@ -1021,7 +1055,7 @@ def private(root, project, workspace, cargo, command):
 
 
 def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
-        idle_days=None):
+        idle_days=None, missing_days=1.0):
     root, project = Path(root).resolve(), Path(project).resolve()
     cargo = os.environ.get("CARGO", "cargo")
     started = time.time()
@@ -1031,7 +1065,7 @@ def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
         return {"role": "plain", "code": code}
     try:
         report = pooled(root, project, workspace, cargo, command, refresh, max_bytes,
-                        debug_deps, idle_days)
+                        debug_deps, idle_days, missing_days)
     except Unsupported as reason:
         log("private build (" + str(reason) + ")")
         report = dict(private(root, project, workspace, cargo, command),
@@ -1062,6 +1096,10 @@ def main():
                         default=float(idle) if idle else None,
                         help="delete the incremental caches of worktrees "
                              "not built for this long")
+    parser.add_argument("--missing-days", type=float, metavar="DAYS",
+                        default=float(os.environ.get("SKIFF_POOL_MISSING_DAYS", "1")),
+                        help="empty the private directory of a worktree that cannot "
+                             "be found once it was last built this long ago")
     parser.add_argument("--debug-deps", metavar="all|NAME,...",
                         default=os.environ.get("SKIFF_POOL_DEBUG_DEPS", ""),
                         help="build these external packages with debug info")
@@ -1070,7 +1108,7 @@ def main():
     cut = argv.index("--") if "--" in argv else len(argv)
     args, command = parser.parse_args(argv[:cut]), argv[cut + 1:]
     report = run(args.pool, args.project, command, args.refresh, args.max_bytes,
-                 args.debug_deps, args.incremental_idle_days)
+                 args.debug_deps, args.incremental_idle_days, args.missing_days)
     if args.report:
         args.report.write_text(json.dumps(report, sort_keys=True))
     log(" ".join(k + "=" + str(report[k]) for k in
