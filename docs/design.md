@@ -787,6 +787,10 @@ cleanup, against 12.818 GiB with plain Cargo, in the repository's real
 container with its real commands. All its builds together took 396 s through
 the tool against 721 s.
 
+The second disk condition counts as passed as well, decided on 2026-12-14 on
+these figures: no figure to reach had been set before the measurement. Of the
+gate only the week of daily use is open, which started the same day.
+
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
 debugger configuration), then a full acceptance run on the host, then the 12 GiB
