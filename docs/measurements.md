@@ -1442,7 +1442,8 @@ directory name; the registry hash is read from a pooled library.
 
 Linux, both Cargo 1.97 and 1.100.1: all 76 checks pass (gdb and LLDB), and
 gdb lists a registry dependency's source on the generated project with
-1.100.1. Not rerun on the host.
+1.100.1. Rerun on the host at commit f634668 with 1.100.1: 74 passed, 2
+skipped for lack of gdb, none failed.
 
 ## The levers, ranked by what has been measured
 
