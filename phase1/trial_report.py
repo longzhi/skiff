@@ -14,7 +14,11 @@ import time
 def main():
     root = Path(sys.argv[1])
     since = time.time() - float(sys.argv[2]) * 86400 if len(sys.argv) > 2 else 0
-    rows = [json.loads(line) for line in (root / "log.jsonl").read_text().splitlines()]
+    log = root / "log.jsonl"
+    if not log.is_file():
+        sys.exit("no %s: no build has gone through the tool with this pool root yet.\n"
+                 "Check `which cargo`, and SKIFF_POOL_ROOT if you set it." % log)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
     rows = [row for row in rows if row["time"] >= since]
     if not rows:
         sys.exit("no invocations")
