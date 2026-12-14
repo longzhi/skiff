@@ -1417,6 +1417,33 @@ Cargo's error about the read-only pool is held back and dropped if a writer
 then repeats the command, and `--message-format=json` (and its variants) is
 handed on instead of falling back.
 
+## 2026-12-14: a newer stable toolchain on the host, and debugger paths
+
+Reported by the host operator at commit bd76867, after the host's stable
+toolchain moved from 1.98.0 to 1.100.1. macOS, ordinary user.
+
+- `acceptance.py`: 69 passed, 2 skipped for lack of gdb, 1 failed, 4 not
+  run after the failure. The failure: LLDB started elsewhere did not list the
+  source of a git dependency with the generated file. Breakpoint and value
+  were right.
+- Project A with the trial setup and a new pool: `build` writer 0 of 371,
+  `test --no-run` writer 330 of 372, no fallback, and no operating system
+  error in the output any more.
+- `check --message-format=json`: pooled, 658 lines on standard output, all
+  JSON, one `build-finished`.
+
+The cause, reproduced on Linux with the same toolchain: Cargo 1.100.1 writes
+trimmed paths of dependencies differently. A git dependency is now
+`/cargo/git/HASH/REVISION/...` and a registry package
+`/cargo/registry/HASH/PACKAGE/...`, where Cargo 1.97 and 1.98 wrote them
+relative to the checkout and registry source directories. The generated
+debugger files now map both forms. The git hash is the one in the checkout's
+directory name; the registry hash is read from a pooled library.
+
+Linux, both Cargo 1.97 and 1.100.1: all 76 checks pass (gdb and LLDB), and
+gdb lists a registry dependency's source on the generated project with
+1.100.1. Not rerun on the host.
+
 ## The levers, ranked by what has been measured
 
 | Lever | Measured | Scope of the measurement |

@@ -41,6 +41,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -432,35 +433,68 @@ def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=(
                 json.dumps(ident).encode()).hexdigest()[:16]
             moving.append(dirs[name])
     variant = hashlib.sha256(json.dumps(moving).encode()).hexdigest()[:8] if moving else ""
+    # Registry source directory -> its packages' (directory name, pool
+    # directory), for finding out how Cargo names that registry in trimmed paths.
+    registries = {}
+    for package in meta["packages"]:
+        if registry(package["source"]) and package["id"] in packages:
+            root = Path(package["manifest_path"]).parent
+            registries.setdefault(str(root.parent), []).append(
+                (root.name, dirs[package["name"]]))
+    facts = dict(facts, registries=registries)
     return (key, packages, flags, policy, dirs, variant, facts,
             Path(meta["target_directory"]), targets)
 
 
-def debugger_files(tree, workspace, facts):
+def debugger_files(tree, workspace, facts, units):
     """Write command files that let a debugger started anywhere find the
     sources behind trimmed paths, and return their directory. Use them with
     `lldb -s FILE` or `gdb -x FILE`. Started in the workspace root, a
     debugger finds local sources without them.
 
-    Trimmed debug info names local files relative to the workspace root,
-    registry and git files relative to Cargo's directory of registry sources
-    or git checkouts, and the standard library under /rustc/COMMIT."""
+    Trimmed debug info names local files relative to the workspace root and
+    the standard library under /rustc/COMMIT. Registry and git files it
+    names in one of two ways, depending on the Cargo version: relative to
+    Cargo's directory of registry sources or git checkouts, or as
+    /cargo/registry/HASH/PACKAGE and /cargo/git/HASH/REVISION. The git hash
+    is the one in the checkout's directory name. The registry hash is
+    Cargo's own, so it is read from a pooled library of that registry."""
     home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
     sources = sorted(p for kind in ("registry/src", "git/checkouts")
                      for p in (home / kind).glob("*") if p.is_dir())
+    maps = [(p.name, p) for p in sources]
+    maps += [("/cargo/git/" + p.name.rsplit("-", 1)[-1], p)
+             for p in sorted((home / "git" / "checkouts").glob("*")) if p.is_dir()]
+    out = tree / "debugger"
+    out.mkdir(exist_ok=True)
+    try:
+        hashes = json.loads((out / "registries.json").read_text())
+    except (FileNotFoundError, ValueError):
+        hashes = {}
+    for source, members in sorted(facts["registries"].items()):
+        for name, directory in members if source not in hashes else ():
+            library = next((units / directory).rglob("*.rmeta"), None)
+            found = library and re.search(
+                rb"/cargo/registry/([0-9a-f]+)/" + re.escape(name.encode()),
+                library.read_bytes())
+            if found:
+                hashes[source] = found.group(1).decode()
+                (out / "registries.json").write_text(json.dumps(hashes))
+            if library:
+                break  # one library tells: this Cargo writes such paths or not
+    maps += [("/cargo/registry/" + value, Path(source))
+             for source, value in sorted(hashes.items())]
     commit = next((line.split(": ", 1)[1] for line in facts["compiler"].splitlines()
                    if line.startswith("commit-hash: ")), None)
     sysroot = facts["sysroot"]
     std = Path(sysroot) / "lib" / "rustlib" / "src" / "rust"
     lldb = ['settings append target.source-map "." "%s"' % workspace]
-    lldb += ['settings append target.source-map "%s" "%s"' % (p.name, p) for p in sources]
+    lldb += ['settings append target.source-map "%s" "%s"' % pair for pair in maps]
     gdb = ['directory "%s"' % workspace]
-    gdb += ['set substitute-path "%s" "%s"' % (p.name, p) for p in sources]
+    gdb += ['set substitute-path "%s" "%s"' % pair for pair in maps]
     if commit and sysroot and std.is_dir():
         lldb.append('settings append target.source-map "/rustc/%s" "%s"' % (commit, std))
         gdb.append('set substitute-path "/rustc/%s" "%s"' % (commit, std))
-    out = tree / "debugger"
-    out.mkdir(exist_ok=True)
     for name, lines in (("lldbinit", lldb), ("gdbinit", gdb)):
         text = "\n".join(lines) + "\n"
         if not (out / name).is_file() or (out / name).read_text() != text:
@@ -987,6 +1021,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                          pool, packages, fmt, not writer)
 
     def finish(result, role, gen):
+        report["debugger"] = str(debugger_files(tree, workspace, facts, gen / "units"))
         report.update(role=role, generation=gen.name, code=result["code"],
                       external=result["external"], fresh=result["fresh"],
                       local=result["local"], local_fresh=result["local_fresh"])
@@ -1042,7 +1077,6 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
         started = stamp(tree / "build.lock")
         (tree / "project").write_text(str(workspace))
         (tree / "artifacts").write_text(str(target))
-        report["debugger"] = str(debugger_files(tree, workspace, facts))
         repair_views(root, key_id, pool)
         for other in (tree / "views").glob("*"):
             if not (pools / other.name.split("-")[0]).exists():

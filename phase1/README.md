@@ -78,8 +78,9 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 with `RUSTC_BOOTSTRAP=1` (testing only) | 76 of 76 |
+| Linux, Cargo 1.97 and 1.100.1 with `RUSTC_BOOTSTRAP=1` (testing only) | 76 of 76 on both |
 | macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 72 of 74 at commit bb14d6a, two skipped for lack of gdb |
+| macOS, Cargo 1.100.1 with `RUSTC_BOOTSTRAP=1` | 69 of 76 at commit bd76867: one debugger check failed and stopped the run; the fix has not been run there |
 | Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
 
 On a real project on macOS and on a generated project with registry
