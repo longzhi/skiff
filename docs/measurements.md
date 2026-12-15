@@ -1482,3 +1482,31 @@ bytes were; see measurement 4 on the host.
 The three counterexamples from the first review were reproduced by the reviewer
 on macOS ARM64 with rustc 1.98.0, and again by the cases in
 [acceptance/](../acceptance/README.md) on Linux with cargo 1.97.0.
+
+## First day of the trial with agents: most builds fell back (2026-12-15)
+
+Measured on the host, from the usage log, after the agents' shells were made
+to find the forwarder: 21 invocations in 10 worktrees, 16 of them (76.2%)
+fallbacks to plain Cargo, 5 as writer, none as reader.
+
+| Reason logged | Count |
+| --- | --- |
+| `cargo metadata --locked` failed | 11 |
+| the build failed outside local code | 5 |
+
+All 11 of the first kind are a lockfile that Cargo had to update: 2 logged
+that error, 9 logged the first line of Cargo's output, a warning about a
+patch that is not used, which Cargo prints before the same error (reproduced
+on Linux with Cargo 1.100.1: a `[patch]` entry no package uses, and a lockfile
+without it). About one per worktree: the lockfile in the repository is behind
+its manifests, so the first build of every new worktree fell back, the build
+that sharing is for.
+
+Changed in the tool: Cargo now updates such a lockfile before the pooled
+build, the way the plain command would, unless the command says `--locked` or
+`--frozen`; the logged reason is the line that starts with `error`. Checked on
+Linux with the acceptance script, 77 of 77 on Cargo 1.97 and 1.100.1. Not yet
+checked on the host.
+
+The 5 builds that failed outside local code, 3 of which ended with an exit
+code other than 0, are not explained yet.

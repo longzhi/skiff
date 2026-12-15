@@ -78,8 +78,9 @@ What the gate asks for:
   command needs dependencies nobody has built yet, and builds them.
 - "private build (...)" means this command was built by plain Cargo without
   sharing. The result is the same; the reason is in the message and the log.
-- `Cargo.lock` is never changed by a pooled build. If a dependency change
-  needs a new lockfile, the build falls back to plain Cargo, which updates it.
+- If a dependency change needs a new lockfile, Cargo updates it before the
+  pooled build, as plain Cargo would. With `--locked` the build goes to plain
+  Cargo, which refuses.
 - A worktree not built for three days loses its incremental cache; its next
   edit builds slower once.
 - Scripts that call Cargo by its full path, an IDE with its own Cargo

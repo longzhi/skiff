@@ -471,10 +471,19 @@ def main():
 
     manifest = trees[1] / "Cargo.toml"
     manifest.write_text(manifest.read_text().replace('version="0.1.0"', 'version="0.2.0"', 1))
+    stale = (trees[1] / "Cargo.lock").read_text()
+    row = pool_run(pool, trees[1], "run", "--locked")
+    check(row["exit"] != 0 and row.get("role") == "private"
+          and "error" in row.get("reason", "")
+          and (trees[1] / "Cargo.lock").read_text() == stale,
+          "with --locked, a lockfile that Cargo would have to update is left to "
+          "plain Cargo, which refuses", row)
     row = pool_run(pool, trees[1], "run")
-    check(row["exit"] == 0 and row.get("role") == "private" and row["stdout"].strip() == "45"
-          and "--locked" in row.get("reason", ""),
-          "a lockfile that Cargo has to update is left to plain Cargo", row)
+    check(row["exit"] == 0 and row.get("role") in ("reader", "writer")
+          and row["stdout"].strip() == "45"
+          and (trees[1] / "Cargo.lock").read_text() != stale,
+          "without it, Cargo updates the lockfile as the plain command would and "
+          "the build is pooled", row)
     print("all checks passed in " + str(root))
 
 

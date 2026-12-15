@@ -67,7 +67,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 76 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 77 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -78,7 +78,7 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 and 1.100.1 with `RUSTC_BOOTSTRAP=1` (testing only) | 76 of 76 on both |
+| Linux, Cargo 1.97 and 1.100.1 with `RUSTC_BOOTSTRAP=1` (testing only) | 77 of 77 on both |
 | macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 72 of 74 at commit bb14d6a, two skipped for lack of gdb |
 | macOS, Cargo 1.100.1 with `RUSTC_BOOTSTRAP=1` | 74 of 76 at commit f634668, two skipped for lack of gdb |
 | Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
@@ -104,8 +104,10 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   the private fallback.
 - While a build reads the pool, Cargo's own messages are passed on without
   its progress bar.
-- The tool runs Cargo with `--locked` and never changes `Cargo.lock`; plain
-  Cargo sometimes tidies it.
+- A lockfile that Cargo has to update is updated before the build, by Cargo,
+  as the plain command would, unless the command says `--locked` or
+  `--frozen`. Where nothing has to change the tool leaves `Cargo.lock` alone;
+  plain Cargo sometimes tidies it.
 - A string the source builds from `env!("CARGO_MANIFEST_DIR")` still holds the
   absolute path. Trimming cannot change it.
 - A worktree whose incremental cache was deleted rebuilds nothing until its

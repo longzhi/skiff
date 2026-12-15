@@ -253,7 +253,7 @@ def toolchain(cargo, cargo_version, root):
     return facts
 
 
-def metadata(cargo, cargo_version, host, targets, project, workspace, cache):
+def metadata(cargo, cargo_version, host, targets, project, workspace, cache, relock=None):
     """`cargo metadata` for the project, kept in the worktree's private
     directory for as long as nothing it was computed from has changed: the
     lockfile, the manifests of all local packages, Cargo's configuration
@@ -290,15 +290,20 @@ def metadata(cargo, cargo_version, host, targets, project, workspace, cache):
         if asked.returncode == 0:
             value = json.loads(asked.stdout)
             targets = [value] if isinstance(value, str) else list(value)
-    found = subprocess.run(
-        [cargo, "metadata", "--locked", "--format-version=1",
-         *(arg for platform in [host, *targets] for arg in ("--filter-platform", platform))],
-        cwd=project, text=True, capture_output=True)
+    ask = [cargo, "metadata", "--format-version=1",
+           *(arg for platform in [host, *targets] for arg in ("--filter-platform", platform))]
+    found = subprocess.run([*ask, "--locked"], cwd=project, text=True, capture_output=True)
+    if found.returncode and relock is not None:
+        # Typically a lockfile that Cargo has to update. The command as given
+        # would do that, so Cargo does it here, the same way, and says so.
+        before = state(files)
+        found = subprocess.run([*ask, *relock], cwd=project, text=True,
+                               stdout=subprocess.PIPE)
     if found.returncode:
-        # Typically a lockfile that Cargo would have to update. Plain Cargo
-        # decides what to do about that, with the arguments as given.
-        raise Unsupported("cargo metadata --locked failed: "
-                          + (found.stderr.strip().splitlines() or ["no message"])[0])
+        # Plain Cargo decides what to do, with the arguments as given.
+        lines = (found.stderr or "").strip().splitlines() or ["no message"]
+        raise Unsupported("cargo metadata failed: " + next(
+            (line for line in lines if line.startswith("error")), lines[0]))
     meta = json.loads(found.stdout)
     manifests = [p["manifest_path"] for p in meta["packages"] if p["source"] is None]
     seen = dict(before, **state(manifests))
@@ -331,7 +336,8 @@ def repository_of(workspace):
     return workspace
 
 
-def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=()):
+def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=(),
+           relock=None):
     """Return (key, external package ids -> names, extra cargo flags, policy,
     package names -> their directory in the pool).
 
@@ -358,7 +364,7 @@ def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=(
     tree = tree_dir(root, workspace)
     tree.mkdir(parents=True, exist_ok=True)
     meta, targets = metadata(cargo, cargo_version, host, list(targets), project, workspace,
-                             tree / "metadata.json")
+                             tree / "metadata.json", relock)
     check_targets(targets)
     local = {p["name"] for p in meta["packages"] if p["source"] is None}
     # An external package that shares a name with a local one stays private:
@@ -999,11 +1005,13 @@ def hold(directory, name, shared=False):
 
 def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_deps,
            idle_days, missing_days=1.0):
+    own = command[1:command.index("--")] if "--" in command else command[1:]
     command, profile, profile_dir, targets, fmt = split_command(command)
     if os.geteuid() == 0:
         raise Unsupported("root ignores read-only permissions")
     key, packages, flags, policy, dirs, variant, facts, target, targets = inputs(
-        cargo, project, workspace, debug_deps, root, profile, targets)
+        cargo, project, workspace, debug_deps, root, profile, targets,
+        None if {"--locked", "--frozen"} & set(own) else [a for a in own if a == "--offline"])
     slots = [profile_dir, *(name + "/" + profile_dir for name in targets)]
     key_id = hashlib.sha256(
         json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
