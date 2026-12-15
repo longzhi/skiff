@@ -17,6 +17,24 @@ export SKIFF_POOL_BOOTSTRAP=1
 export SKIFF_POOL_INCREMENTAL_IDLE_DAYS=3
 ```
 
+`phase1` is on the `work` branch only, so `/path/to/skiff` has to be a
+checkout of that branch.
+
+A shell that an agent starts is not interactive and does not read `~/.zshrc`.
+With zsh the lines belong in `~/.zshenv` and `~/.zprofile` as well, the second
+because a login shell may put another `cargo` in front again. Check both ways
+of starting a shell from a clean environment, then restart the agent and have
+it run `which cargo`:
+
+```bash
+env -i HOME="$HOME" zsh -c 'which cargo'
+env -i HOME="$HOME" zsh -lc 'which cargo'
+```
+
+On the host a day went by with no build through the tool before this was
+found: `which cargo` in the terminal showed the forwarder, in the agents it
+did not.
+
 The pool root is `~/.cache/skiff-pool` unless `SKIFF_POOL_ROOT` says
 otherwise. It needs to be on the same volume as the worktrees for finished
 programs to be hard links instead of copies. The tool must not run as root.
