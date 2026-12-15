@@ -39,6 +39,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -580,16 +581,31 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
            *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
     env, held, pending = dict(os.environ), [], [] if tentative and fmt else None
-    if tentative and sys.stderr.isatty():
+    if sys.stderr.isatty():
         env.setdefault("CARGO_TERM_COLOR", "always")
+        if not tentative:  # Cargo writes to a pipe here and would drop its bar
+            env.setdefault("CARGO_TERM_PROGRESS_WHEN", "always")
+            env.setdefault("CARGO_TERM_PROGRESS_WIDTH",
+                           str(shutil.get_terminal_size().columns))
+    tail = []  # the end of what Cargo itself said, for the log if it fails
 
     def errors(stream):
-        for line in stream:
-            if held or line.startswith("error"):
-                held.append(line)
-            else:
-                sys.stderr.write(line)
-                sys.stderr.flush()
+        if tentative:
+            for line in stream:
+                if held or line.startswith(b"error"):
+                    held.append(line.decode(errors="replace"))
+                else:
+                    sys.stderr.buffer.write(line)
+                    sys.stderr.flush()
+            return
+        while True:  # as it comes, so that the progress bar moves
+            data = os.read(stream.fileno(), 65536)
+            if not data:
+                break
+            sys.stderr.buffer.write(data)
+            sys.stderr.flush()
+            tail.append(data)
+            del tail[:-64]
 
     def emit(line):
         if pending is None:
@@ -608,13 +624,12 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
         parts = path.relative_to(pool).parts  # generation, "units", dir, hash, ...
         return "/".join(parts[2:4]) if len(parts) > 3 and parts[1] == "units" else None
     complete, finished, local_error, misplaced = set(), None, False, False
+    foreign = []  # errors the compiler reported in packages of the pool
     with subprocess.Popen(cmd, cwd=project, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE if tentative else None,
-                          text=True, errors="replace") as proc:
-        reader = threading.Thread(target=errors, args=(proc.stderr,)) if tentative else None
-        if reader:
-            reader.start()
-        for line in proc.stdout:
+                          stderr=subprocess.PIPE) as proc:
+        reader = threading.Thread(target=errors, args=(proc.stderr,))
+        reader.start()
+        for line in io.TextIOWrapper(proc.stdout, errors="replace"):
             msg = None
             if line.startswith('{"reason":'):
                 try:
@@ -632,8 +647,12 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
             if reason == "compiler-message":
                 if not fmt:
                     sys.stderr.write(msg["message"].get("rendered") or "")
-                if msg["message"].get("level") == "error" and not shared:
-                    local_error = True
+                if msg["message"].get("level") == "error":
+                    if shared:
+                        foreign.append("%s: error: %s" % (
+                            packages[msg["package_id"]], msg["message"].get("message")))
+                    else:
+                        local_error = True
             elif reason == "build-finished":
                 finished = msg["success"]
                 if pending is not None and (finished or local_error):
@@ -659,11 +678,14 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
                     local += 1
                     local_fresh += int(msg["fresh"])
         code = proc.wait()
-        if reader:
-            reader.join()
+        reader.join()
     if finished or local_error:  # otherwise a writer repeats the command
         sys.stderr.write("".join(held))
+    said = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", b"".join(tail).decode(errors="replace"))
+    said = [line.rsplit("\r", 1)[-1] for line in said.splitlines()]
+    first = next((i for i, line in enumerate(said) if line.startswith("error")), len(said))
     return {"code": code, "built": finished, "local_error": local_error,
+            "said": (foreign + said[first:])[:12],
             "misplaced": misplaced, "external": seen, "fresh": fresh,
             "local": local, "local_fresh": local_fresh,
             "complete": complete}
@@ -1112,9 +1134,21 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                         continue  # another writer published meanwhile: read again
                     old = pool / tried if tried else None
                     result, gen = publish(old, read_manifest(old) if old else None)
+                    if old and not (result["built"] or result["local_error"]):
+                        # Cargo may have found a unit of the pool out of date,
+                        # a build script that reads the environment for one,
+                        # and cannot rebuild it over sealed files. Once more
+                        # with only the units it reported as they are.
+                        log("a unit of the pool may be out of date; rebuilding what "
+                            "Cargo did not confirm")
+                        was = read_manifest(gen)
+                        result, gen = publish(gen, dict(was, units=[
+                            u for u in was["units"] if u in result["complete"]]))
                     report["collected"] = collect(pool)
                 if not (result["built"] or result["local_error"]):
-                    raise Unsupported("the build failed outside local code")
+                    failed = Unsupported("the build failed outside local code")
+                    failed.detail = result["said"]
+                    raise failed
                 return finish(result, "writer", gen)
             raise Unsupported("the pool kept changing")
         finally:
@@ -1162,8 +1196,10 @@ def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
         log("private build (" + str(reason) + ")")
         report = dict(private(root, project, workspace, cargo, command),
                       reason=str(reason))
+        if getattr(reason, "detail", None):  # what Cargo said when it failed
+            report["detail"] = reason.detail
     # One line per invocation, for counting fallbacks over a period of use.
-    entry = {k: report[k] for k in ("role", "reason", "code", "external", "fresh",
+    entry = {k: report[k] for k in ("role", "reason", "detail", "code", "external", "fresh",
                                     "local", "local_fresh", "pool") if k in report}
     entry.update(time=round(started), seconds=round(time.time() - started, 3),
                  command=(command or ["build"])[0], tree=tree_dir(root, workspace).name)

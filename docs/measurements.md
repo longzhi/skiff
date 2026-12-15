@@ -1508,5 +1508,25 @@ build, the way the plain command would, unless the command says `--locked` or
 Linux with the acceptance script, 77 of 77 on Cargo 1.97 and 1.100.1. Not yet
 checked on the host.
 
-The 5 builds that failed outside local code, 3 of which ended with an exit
-code other than 0, are not explained yet.
+The 5 builds that failed outside local code were in three worktrees; 4 of
+them succeeded in the fallback, so plain Cargo built what the pooled build did
+not. The log did not hold what Cargo had said. Run again by hand in one of
+those worktrees, from a terminal instead of the agent's shell, the same
+command succeeded as writer, 174 of 176 units fresh.
+
+A defect found on Linux while adding that text to the log, and assumed, not
+shown, to be the cause on the host: when Cargo finds a unit of the pool out of
+date, for one because its build script names an environment variable with
+`rerun-if-env-changed` and the variable differs, it rebuilds the unit in
+place. In a writer's new generation that unit is hard links to sealed files,
+the write fails with "Permission denied", and the old unit was kept, so every
+later build in that environment fell back as well. An agent's shell and a
+terminal differ in their environment, which fits what the host showed.
+
+Changed in the tool: after such a failure the writer builds once more with
+only the units Cargo reported as they are, so the others are built anew; and
+a fallback of this kind is logged with the lines Cargo printed. Cargo's first
+error still appears on the terminal before the second build. Two environments
+that take turns on one pool rebuild such units each time, as they would in
+one shared target directory. Checked on Linux, 82 of 82 on Cargo 1.97 and
+1.100.1. Not yet checked on the host.

@@ -49,6 +49,8 @@ def external(root, name, value):
           "#[inline(never)] pub fn %s_echo(value: u32) -> u32 { value }\n"
           % (name[-3:], name[-3:]))
     write(dep, "build.rs", 'fn main() { println!("cargo:rerun-if-changed=build.rs");\n'
+          ' println!("cargo:rerun-if-env-changed=FIXTURE_FAIL");\n'
+          ' if std::env::var("FIXTURE_FAIL").as_deref() == Ok("1") { panic!("asked to fail"); }\n'
           ' let out = std::env::var("OUT_DIR").unwrap();\n'
           ' std::fs::write(out + "/generated.rs", "pub const GENERATED: u32 = %d;").unwrap(); }\n'
           % value)
@@ -484,6 +486,32 @@ def main():
           and (trees[1] / "Cargo.lock").read_text() != stale,
           "without it, Cargo updates the lockfile as the plain command would and "
           "the build is pooled", row)
+
+    # A build script of the pool that reads the environment: Cargo rebuilds
+    # the unit when the variable changes, which it cannot do over sealed files.
+    os.environ["FIXTURE_FAIL"] = "0"
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row.get("role") == "writer" and row["stdout"].strip() == "43",
+          "a unit of the pool that Cargo finds out of date is rebuilt in the pool", row)
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row.get("role") == "reader",
+          "and is read from there afterwards", row)
+    row = pool_run(pool, trees[1], "run")
+    check(row["exit"] == 0 and row.get("role") in ("reader", "writer"),
+          "also by another worktree", row)
+    os.environ["FIXTURE_FAIL"] = "1"
+    row = pool_run(pool, trees[0], "build")
+    del os.environ["FIXTURE_FAIL"]
+    last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
+    check(row["exit"] != 0 and row.get("role") == "private"
+          and row.get("reason") == "the build failed outside local code"
+          and any("error" in line for line in last.get("detail", []))
+          and any("asked to fail" in line for line in last.get("detail", [])),
+          "a build that fails in a package of the pool is logged with what Cargo said", last)
+    row = pool_run(pool, trees[0], "run")
+    check(row["exit"] == 0 and row.get("role") in ("reader", "writer")
+          and row["stdout"].strip() == "43",
+          "and the pool serves the worktree again afterwards", row)
     print("all checks passed in " + str(root))
 
 

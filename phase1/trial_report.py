@@ -32,6 +32,11 @@ def main():
         print("fallback reasons:")
         for reason, count in reasons.most_common():
             print("  %5d  %s" % (count, reason))
+    said = Counter(row["detail"][0] for row in rows if row.get("detail"))
+    if said:
+        print("what Cargo said first when a pooled build failed:")
+        for line, count in said.most_common():
+            print("  %5d  %s" % (count, line))
     failed = sum(1 for row in rows if row.get("code"))
     print("exit code not 0: %d (includes ordinary compile and test failures)" % failed)
     pooled = [row for row in rows if "external" in row]
