@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
+import time
 import sys
 import tempfile
 
@@ -512,6 +514,29 @@ def main():
     check(row["exit"] == 0 and row.get("role") in ("reader", "writer")
           and row["stdout"].strip() == "43",
           "and the pool serves the worktree again afterwards", row)
+
+    # Tests that run for long must not keep other worktrees from adding to
+    # the pool: the writer only builds, the tests run afterwards as a reader.
+    go = root / "go"
+    write(trees[0], "tests/wait.rs", '#[test] fn waits() { for _ in 0..600 {\n'
+          ' if std::path::Path::new(%s).exists() { return; }\n'
+          ' std::thread::sleep(std::time::Duration::from_millis(100)); }\n'
+          ' panic!("nobody else got to build"); }\n' % json.dumps(str(go)))
+    pool2, rows = root / "pool2", {}
+    tester = threading.Thread(
+        target=lambda: rows.update(test=pool_run(pool2, trees[0], "test")))
+    tester.start()
+    while tester.is_alive() and not list(pool2.glob("pools/*/current")):
+        time.sleep(0.1)
+    row = pool_run(pool2, trees[1], "build", extra=["--refresh"])
+    done = tester.is_alive()
+    go.write_text("")
+    tester.join()
+    check(row["exit"] == 0 and row.get("role") == "writer" and done
+          and rows["test"]["exit"] == 0 and rows["test"].get("role") == "writer"
+          and "test waits ... ok" in rows["test"]["stdout"],
+          "while one worktree's tests run, another worktree adds to the pool",
+          [row, rows])
     print("all checks passed in " + str(root))
 
 

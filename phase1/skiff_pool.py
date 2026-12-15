@@ -59,6 +59,9 @@ POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
 PRIVATE_ONLY_ARGS = ("--target-dir", "--config", "--manifest-path", "-Z")
 
 
+SAME_TREE = "waiting for another Cargo command in this worktree to end"
+
+
 class Unsupported(Exception):
     """The pool cannot serve this command; the private fallback can."""
 
@@ -84,16 +87,20 @@ def version(tool, *args):
 
 
 @contextmanager
-def flock(path, shared=False, blocking=True):
-    """Yield True while the lock is held, or False if it was busy."""
+def flock(path, shared=False, blocking=True, waiting=None):
+    """Yield True while the lock is held, or False if it was busy. `waiting`
+    is said once if the lock is not free at once."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         try:
-            fcntl.flock(handle, mode | (0 if blocking else fcntl.LOCK_NB))
+            fcntl.flock(handle, mode | (0 if blocking and not waiting else fcntl.LOCK_NB))
         except BlockingIOError:
-            yield False
-            return
+            if not waiting:
+                yield False
+                return
+            log(waiting)
+            fcntl.flock(handle, mode)
         yield True
 
 
@@ -565,14 +572,17 @@ def point_view(view, slots, dirs, units, create):
 
 
 def run_cargo(cargo, flags, policy, command, project, view, target, pool, packages,
-              fmt=None, tentative=False):
+              fmt=None, tentative=False, prelude=False):
     """Run the command. Return a dict with what Cargo reported.
 
     fmt is the JSON message format the caller asked for: Cargo's messages
     then go to standard output as they are instead of being shown as text.
     A tentative run is a reader's: if it ends because the pool lacks a unit,
     a writer repeats it, so Cargo's own error about the read-only pool and
-    the JSON messages of the unfinished build are held back and dropped."""
+    the JSON messages of the unfinished build are held back and dropped.
+    A prelude is a writer's build ahead of a reader that runs the tests or
+    the program: what it has to say about local code the reader says again,
+    so it is shown only if the build fails."""
     # Arguments, not environment variables: a Cargo that the tests or the
     # program start must not inherit these directories.
     cmd = [cargo, *flags, command[0], "--locked", "--message-format=" + (fmt or "json"),
@@ -580,7 +590,8 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
            "--config", "build.build-dir=" + json.dumps(str(view)),
            *(arg for setting in policy for arg in ("--config", setting)),
            *command[1:]]
-    env, held, pending = dict(os.environ), [], [] if tentative and fmt else None
+    env, held, late = dict(os.environ), [], []
+    pending = [] if (tentative or prelude) and fmt else None
     if sys.stderr.isatty():
         env.setdefault("CARGO_TERM_COLOR", "always")
         if not tentative:  # Cargo writes to a pipe here and would drop its bar
@@ -645,7 +656,9 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
             if fmt:
                 emit(line)
             if reason == "compiler-message":
-                if not fmt:
+                if prelude:
+                    late.append(msg["message"].get("rendered") or "")
+                elif not fmt:
                     sys.stderr.write(msg["message"].get("rendered") or "")
                 if msg["message"].get("level") == "error":
                     if shared:
@@ -655,7 +668,7 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
                         local_error = True
             elif reason == "build-finished":
                 finished = msg["success"]
-                if pending is not None and (finished or local_error):
+                if pending is not None and not prelude and (finished or local_error):
                     sys.stdout.write("".join(pending))  # this run is the final one
                     sys.stdout.flush()
                     pending = None
@@ -681,6 +694,11 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
         reader.join()
     if finished or local_error:  # otherwise a writer repeats the command
         sys.stderr.write("".join(held))
+    if prelude and not finished:  # no reader follows
+        if not fmt:
+            sys.stderr.write("".join(late))
+        sys.stdout.write("".join(pending or []))
+        sys.stdout.flush()
     said = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", b"".join(tail).decode(errors="replace"))
     said = [line.rsplit("\r", 1)[-1] for line in said.splitlines()]
     first = next((i for i, line in enumerate(said) if line.startswith("error")), len(said))
@@ -1007,13 +1025,19 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0, missing_days=1.0):
 
 
 @contextmanager
-def hold(directory, name, shared=False):
+def hold(directory, name, shared=False, waiting=None):
     """Lock a directory that eviction may delete while we wait for it."""
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     while True:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / name
         with path.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            try:
+                fcntl.flock(handle, mode | (fcntl.LOCK_NB if waiting else 0))
+            except BlockingIOError:
+                log(waiting)
+                waiting = None
+                fcntl.flock(handle, mode)
             try:
                 same = os.path.samestat(os.fstat(handle.fileno()), path.stat())
             except FileNotFoundError:
@@ -1045,10 +1069,20 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     view = tree / "views" / (key_id + ("-" + variant if variant else ""))
     report = {"pool": key_id, "target": str(target), "private": str(tree)}
 
+    # A writer only builds. Tests and programs run afterwards, as a reader:
+    # they can take hours, and nobody else can add to the pool meanwhile.
+    own_args = command[1:command.index("--")] if "--" in command else command[1:]
+    build_only = {"run": ["build", *own_args],
+                  "test": ["test", "--no-run", *own_args]}.get(command[0])
+    if "--no-run" in own_args:
+        build_only = None
+    wrote = []
+
     def attempt(units, writer):
         point_view(view, slots, dirs, units, writer)
-        return run_cargo(cargo, flags, policy, command, project, view, target,
-                         pool, packages, fmt, not writer)
+        return run_cargo(cargo, flags, policy, build_only if writer and build_only else command,
+                         project, view, target, pool, packages, fmt, not writer,
+                         bool(writer and build_only))
 
     def finish(result, role, gen):
         report["debugger"] = str(debugger_files(tree, workspace, facts, gen / "units"))
@@ -1100,7 +1134,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
         return os.readlink(link) if link.is_symlink() else None
 
     started = None
-    with hold(tree, "build.lock"), ExitStack() as using:
+    with hold(tree, "build.lock", waiting=SAME_TREE), ExitStack() as using:
         using.enter_context(hold(pool, "use.lock", shared=True))
         # The start of this invocation, as this file system stores times.
         os.utime(tree / "build.lock")
@@ -1126,10 +1160,13 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                     if result["fresh"] != result["external"]:
                         raise Unsupported("a reader wrote into the pool")
                     if result["built"] or result["local_error"]:
-                        return finish(result, "reader", gen)
+                        if wrote:  # this invocation added to the pool first
+                            result = dict(result, fresh=min(wrote[0], result["fresh"]))
+                        return finish(result, "writer" if wrote else "reader", gen)
                     tried = gen.name
                     log("the pool lacks a unit this command needs; extending it")
-                with flock(pool / "writer.lock"):
+                with flock(pool / "writer.lock", waiting="waiting for another worktree's "
+                           "build that is adding to the pool"):
                     if not refresh and current_name() != tried:
                         continue  # another writer published meanwhile: read again
                     old = pool / tried if tried else None
@@ -1149,6 +1186,9 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                     failed = Unsupported("the build failed outside local code")
                     failed.detail = result["said"]
                     raise failed
+                if build_only and result["built"]:
+                    wrote.append(result["fresh"])
+                    continue  # now run it, without the writer's lock
                 return finish(result, "writer", gen)
             raise Unsupported("the pool kept changing")
         finally:
@@ -1166,7 +1206,7 @@ def private(root, project, workspace, cargo, command):
     command = list(command or ["build"])
     found = subprocess.run([cargo, "metadata", "--no-deps", "--format-version=1"],
                            cwd=project, capture_output=True, text=True)
-    with hold(tree, "build.lock"):
+    with hold(tree, "build.lock", waiting=SAME_TREE):
         (tree / "project").write_text(str(workspace))
         if found.returncode == 0:
             (tree / "artifacts").write_text(json.loads(found.stdout)["target_directory"])

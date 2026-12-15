@@ -67,7 +67,7 @@ To read values inside a dependency, build with `--debug-deps NAME` first.
 
 ## Checked
 
-`acceptance.py` runs 82 checks on a small fixture: four concurrent worktrees
+`acceptance.py` runs 83 checks on a small fixture: four concurrent worktrees
 with different local edits, pool extension, local code staying fresh in the
 other trees after an extension, a local compile error, a failing program, a
 writer killed before the switch and in mid-build (alone, and together with
@@ -78,7 +78,7 @@ not installed).
 
 | Where | Result |
 |---|---|
-| Linux, Cargo 1.97 and 1.100.1 with `RUSTC_BOOTSTRAP=1` (testing only) | 82 of 82 on both |
+| Linux, Cargo 1.97 and 1.100.1 with `RUSTC_BOOTSTRAP=1` (testing only) | 83 of 83 on both |
 | macOS, Cargo 1.98.0 with `RUSTC_BOOTSTRAP=1` | 72 of 74 at commit bb14d6a, two skipped for lack of gdb |
 | macOS, Cargo 1.100.1 with `RUSTC_BOOTSTRAP=1` | 74 of 76 at commit f634668, two skipped for lack of gdb |
 | Linux container on macOS (Colima, virtiofs), Cargo 1.100.1, ordinary user | 60 of 60 at commit cbcd3d8 with no debugger and no wasm target; as root everything falls back |
@@ -104,6 +104,9 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
   the private fallback.
 - While a build reads the pool, Cargo's own messages are passed on without
   its progress bar.
+- Two Cargo commands in one worktree run one after the other, the second
+  waiting for the first to end, tests and programs it runs included. Plain
+  Cargo waits only while the first one builds. The tool says when it waits.
 - A lockfile that Cargo has to update is updated before the build, by Cargo,
   as the plain command would, unless the command says `--locked` or
   `--frozen`. Where nothing has to change the tool leaves `Cargo.lock` alone;

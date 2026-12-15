@@ -1530,3 +1530,29 @@ error still appears on the terminal before the second build. Two environments
 that take turns on one pool rebuild such units each time, as they would in
 one shared target directory. Checked on Linux, 82 of 82 on Cargo 1.97 and
 1.100.1. Not yet checked on the host.
+
+## Agents waited for the pool for half an hour and more (2026-12-15)
+
+Reported from the host by the agent that runs the others, not reproduced
+there: while the main checkout ran its full checks for about 2.5 hours, three
+agents in other worktrees of the same repository waited for 25 minutes and
+more, without output, and two builds ran into the agents' time limit. The
+agent then turned the tool off for the other agents.
+
+The cause, read from the code and reproduced on Linux: an invocation that
+adds to the pool held the pool's writer lock until its Cargo command ended,
+and for `cargo test` and `cargo run` that includes the tests and the program.
+Every other worktree that lacked one unit waited for that long, silently.
+
+Changed in the tool: a writer only builds (`test --no-run`, `build` for
+`run`), publishes, lets go of the lock and then runs the command as a reader.
+Waiting for the pool or for the worktree is said on standard error. Checked
+on Linux, 83 of 83 on Cargo 1.97 and 1.100.1, with a test that does not end
+until another worktree has added to the pool. Not yet checked on the host.
+
+Still so: two commands in one worktree run one after the other, tests
+included, where plain Cargo waits only for the build.
+
+Also reported, not explained: in an earlier stress test a test program
+"could not be executed". The agent guessed that another worktree replaced
+files; nothing measured supports or excludes that yet.
