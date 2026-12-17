@@ -32,6 +32,11 @@ def main():
         print("fallback reasons:")
         for reason, count in reasons.most_common():
             print("  %5d  %s" % (count, reason))
+    for what in ("pool", "worktree"):
+        waits = sorted(row["waited"][what] for row in rows if what in row.get("waited", {}))
+        if waits:
+            print("waited for the %s: %d invocations, median %.1f s, longest %.1f s, %.1f s in all"
+                  % (what, len(waits), waits[len(waits) // 2], waits[-1], sum(waits)))
     said = Counter(row["detail"][0] for row in rows if row.get("detail"))
     if said:
         print("what Cargo said first when a pooled build failed:")

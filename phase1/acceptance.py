@@ -491,6 +491,12 @@ def main():
 
     # A build script of the pool that reads the environment: Cargo rebuilds
     # the unit when the variable changes, which it cannot do over sealed files.
+    if shutil.which("cargo-clippy"):
+        row = pool_run(pool, trees[0], "clippy")
+        check(row["exit"] == 0 and row.get("role") in ("reader", "writer"),
+              "`cargo clippy` goes through the pool", row)
+    else:
+        print("skip cargo-clippy is not installed: clippy is not checked")
     os.environ["FIXTURE_FAIL"] = "0"
     row = pool_run(pool, trees[0], "run")
     check(row["exit"] == 0 and row.get("role") == "writer" and row["stdout"].strip() == "43",

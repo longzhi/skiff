@@ -59,6 +59,7 @@ POOLED = {"build", "b", "check", "c", "test", "t", "run", "r", "clippy"}
 PRIVATE_ONLY_ARGS = ("--target-dir", "--config", "--manifest-path", "-Z")
 
 
+WAITED = {}  # what this invocation waited for -> seconds
 SAME_TREE = "waiting for another Cargo command in this worktree to end"
 
 
@@ -100,7 +101,9 @@ def flock(path, shared=False, blocking=True, waiting=None):
                 yield False
                 return
             log(waiting)
+            since = time.time()
             fcntl.flock(handle, mode)
+            WAITED[waiting] = WAITED.get(waiting, 0) + time.time() - since
         yield True
 
 
@@ -585,7 +588,9 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
     so it is shown only if the build fails."""
     # Arguments, not environment variables: a Cargo that the tests or the
     # program start must not inherit these directories.
-    cmd = [cargo, *flags, command[0], "--locked", "--message-format=" + (fmt or "json"),
+    # The flags follow the subcommand: `cargo clippy` hands on to the Cargo
+    # it starts only what comes after its name.
+    cmd = [cargo, command[0], *flags, "--locked", "--message-format=" + (fmt or "json"),
            "--target-dir", str(target),
            "--config", "build.build-dir=" + json.dumps(str(view)),
            *(arg for setting in policy for arg in ("--config", setting)),
@@ -1036,8 +1041,9 @@ def hold(directory, name, shared=False, waiting=None):
                 fcntl.flock(handle, mode | (fcntl.LOCK_NB if waiting else 0))
             except BlockingIOError:
                 log(waiting)
-                waiting = None
+                said, waiting, since = waiting, None, time.time()
                 fcntl.flock(handle, mode)
+                WAITED[said] = WAITED.get(said, 0) + time.time() - since
             try:
                 same = os.path.samestat(os.fstat(handle.fileno()), path.stat())
             except FileNotFoundError:
@@ -1074,7 +1080,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
     own_args = command[1:command.index("--")] if "--" in command else command[1:]
     build_only = {"run": ["build", *own_args],
                   "test": ["test", "--no-run", *own_args]}.get(command[0])
-    if "--no-run" in own_args:
+    if {"--no-run", "--doc"} & set(own_args):  # Cargo takes only one of them
         build_only = None
     wrote = []
 
@@ -1243,6 +1249,9 @@ def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
                                     "local", "local_fresh", "pool") if k in report}
     entry.update(time=round(started), seconds=round(time.time() - started, 3),
                  command=(command or ["build"])[0], tree=tree_dir(root, workspace).name)
+    if WAITED:  # seconds, by what was waited for
+        entry["waited"] = {("worktree" if text == SAME_TREE else "pool"): round(seconds, 3)
+                           for text, seconds in WAITED.items()}
     with (root / "log.jsonl").open("a") as stream:
         stream.write(json.dumps(entry, sort_keys=True) + "\n")
     return report

@@ -1556,3 +1556,57 @@ included, where plain Cargo waits only for the build.
 Also reported, not explained: in an earlier stress test a test program
 "could not be executed". The agent guessed that another worktree replaced
 files; nothing measured supports or excludes that yet.
+
+## Two days of daily use by agents (2026-12-17)
+
+Measured on the host by Codex from the usage log, read-only, tool at commit
+7f6bd58, Cargo 1.100.1. Counted from the moment that commit was pulled, about
+51 hours.
+
+| | |
+| --- | --- |
+| Invocations | 4,409 in 99 worktrees |
+| Reader | 3,346 (75.89%) |
+| Writer | 684 (15.51%) |
+| Fallback to plain Cargo | 379 (8.60%) |
+| External units over the last 7 days | 315,500 used, 49,438 compiled |
+
+The units figure counts a worktree's own repeated builds too, so it is not a
+rate of sharing between worktrees.
+
+Fallbacks by what Cargo said first:
+
+| | Count | Cause |
+| --- | --- | --- |
+| profile is not valid, `trim-paths` is required | 316 | Defect, reproduced on Linux: `cargo clippy` never went through the pool. It hands on to the Cargo it starts only what follows its name, and the tool put its `-Z` flags in front. 283 of these succeeded in the fallback |
+| `--message-format=short` | 24 | Not pooled, by design |
+| can't skip running doc tests with `--no-run` | 16 | Defect brought in by 7f6bd58: the writer's build-only form of `test --doc` |
+| no test target named ..., unexpected argument ... | 23 | Commands Cargo refuses under plain Cargo as well |
+
+Correctness, in a copy of project A in `/tmp` with a new pool: the full test
+suite through the tool and under plain Cargo, 1,097 passed, 0 failed and 84
+ignored on both sides, the same sets of test names.
+
+Waiting: both messages appeared in the agents' output. One case could be
+followed in the log: a `test` in a worktree waited about 10 minutes for a
+`build` in the same worktree. The log held one figure for a whole invocation,
+so how long invocations waited in all cannot be told from it. The ten longest
+invocations were all `cargo test`, up to 16,600 s, nine of them in one
+worktree.
+
+Disk: the quota was 40 GiB. What the tool counts against it was 41.327 GiB
+while builds were running. `du` showed the pool root at 51 GiB and four
+minutes later at 40 GiB, of which the pool itself 0.9 GiB and the private
+directories the rest; 6 private directories existed for 99 worktrees used.
+Assumed, not shown: the quota is too small for this many worktrees, so
+private directories are evicted and rebuilt all the time.
+
+The test program that "could not be executed", before 7f6bd58: Cargo's
+message was found, `could not execute process ... (never executed)` for a
+test executable after 225 tests in 8 test targets had passed in the same
+run. The line with the operating system's error was not kept. Not explained.
+
+Changed in the tool after this report: the flags follow the subcommand, so
+clippy is pooled; `test --doc` is built by the writer as it is; the log holds
+how long an invocation waited for the pool and for its worktree. Checked on
+Linux, 84 of 84 on Cargo 1.97 and 1.100.1. Not yet checked on the host.
