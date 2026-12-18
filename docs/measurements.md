@@ -1675,3 +1675,24 @@ written to within the hour, after the tool's last command in that worktree
 ended. Not covered by the acceptance script.
 
 The log now also holds how many things an invocation evicted.
+
+## The fixes of 2df9454 on the host (2026-12-18)
+
+Run by Codex on the Mac with Cargo 1.100.1, the tool at 2df9454, pulled at
+Unix time 1797599595.
+
+- Acceptance script, started as it is in the shell that has the forwarder
+  first on `PATH`: 82 passed, 2 skipped (no gdb), 0 failed.
+- Copy of project A in `/tmp` with a new pool: `cargo build` exit 0,
+  `role=writer external=371 fresh=0`; `cargo clippy` exit 0,
+  `role=writer external=445 fresh=180`. Neither printed "has been
+  stabilized", neither fell back to a private build.
+- Default pool, the day before the pull: 351 invocations in 18 worktrees,
+  reader 88.3%, writer 8.0%, private 3.7%; 92.50% of the external units were
+  not compiled. Waits: twice for the pool, 40.1 s and 24.3 s; once for the
+  worktree, 688.5 s.
+
+The report printed the upper of the two middle waits as the median when
+their number was even (40.1 s where 32.2 s is right). Corrected.
+
+One agent process still holds the 40 GiB quota in its environment.
