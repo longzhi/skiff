@@ -1610,3 +1610,68 @@ Changed in the tool after this report: the flags follow the subcommand, so
 clippy is pooled; `test --doc` is built by the writer as it is; the log holds
 how long an invocation waited for the pool and for its worktree. Checked on
 Linux, 84 of 84 on Cargo 1.97 and 1.100.1. Not yet checked on the host.
+
+## Host check of five fixes, and where the disk went (2026-12-18)
+
+Measured on the host by Codex, tool at commit 01f174b, Cargo 1.100.1.
+
+Acceptance script: 82 passed, 2 skipped for lack of gdb, 0 failed, with the
+real Cargo first on `PATH`. Started as first asked, with the forwarder on
+`PATH` and `SKIFF_POOL_OFF=1` set, it stopped at the forwarder check after 70
+passes: the script handed that variable on to the forwarder it tests. The
+script now clears the forwarder's variables and takes the forwarder's
+directory off `PATH`; checked on Linux in that arrangement.
+
+On a copy of project A in `/tmp`, new pool:
+
+| Command | Role | External units | Fresh | Seconds |
+| --- | --- | --- | --- | --- |
+| `cargo build` | writer | 371 | 0 | 46.1 |
+| `cargo clippy` | writer | 445 | 180 | 27.0 |
+| `cargo clippy` again | reader | 445 | 445 | 1.5 |
+
+Clippy reported the same 242 diagnostics as under plain Cargo. `cargo test
+--doc` passed as writer on a small library made for it; project A has no
+library, and there the tool extended the pool, built once more and fell back
+before plain Cargo gave the same error.
+
+Cargo 1.100 has the per-unit layout without the flag and warns when given
+it. The tool now asks Cargo and leaves the flag out; checked on Linux with
+1.100.1, where the warning is gone, and with 1.97, which still needs it.
+
+The quota is 80 GiB since this day, by the user's decision.
+
+Disk. The volume went from about 633 GiB used on 2026-12-15 to about 753 GiB
+on 2026-12-17, while what the tool manages stayed near its 40 GiB quota. No
+snapshot exists to compare with, so what follows is the size of files created
+in the last 72 hours that still exist, not a net growth:
+
+| | GiB |
+| --- | --- |
+| Rust build directories of project C, 26 of them | 50.5 |
+| of which `target-linux`, written by builds inside the container | 23.0 |
+| System images under a worktree of project D | 28.6 |
+| Image and kernel output of project C | 17.7 |
+
+Of 42 Rust build directories in the home directory, 72.1 GiB, the tool knew
+1. The others were written by Cargo inside the container, which does not
+start the forwarder, by commands with `SKIFF_POOL_OFF=1`, `--manifest-path`
+or `--target-dir`, and by the real Cargo called directly. Raising the quota
+does nothing about these.
+
+The test program that could not be executed on 2026-12-15: its path was in
+the worktree's own target directory, in the per-unit layout that Cargo 1.100
+uses by itself; the command, started at 16:19, has no line in the usage log,
+and the agents' shells did not find the forwarder until that evening. The
+pool root held 2.0 GiB then and no quota was set. So the tool did not run
+that command and did not delete anything. The user had cleaned target
+directories by hand that afternoon for lack of disk space; that this removed
+the test programs is assumed, the times were not compared.
+
+What this showed about the tool all the same, read from the code: the quota
+deleted the target directory of an idle worktree without knowing whether a
+plain Cargo was at work there. It now leaves a target directory that was
+written to within the hour, after the tool's last command in that worktree
+ended. Not covered by the acceptance script.
+
+The log now also holds how many things an invocation evicted.

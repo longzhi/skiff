@@ -243,7 +243,7 @@ def toolchain(cargo, cargo_version, root):
     build cost more than a build that has nothing to do."""
     ident = json.dumps([cargo_version, os.environ.get("RUSTC"), shutil.which("rustc"),
                         os.environ.get("RUSTUP_TOOLCHAIN")])
-    cache = root / "probes" / ("toolchain-%s.json" % hashlib.sha256(
+    cache = root / "probes" / ("toolchain2-%s.json" % hashlib.sha256(
         ident.encode()).hexdigest()[:16])
     try:
         return json.loads(cache.read_text())
@@ -253,6 +253,10 @@ def toolchain(cargo, cargo_version, root):
     facts = {
         "layout": LAYOUT_FLAG in subprocess.run(
             [cargo, "-Z", "help"], capture_output=True, text=True).stdout,
+        # A Cargo that has the layout without the flag says so when given it.
+        "layout_stable": "stabilized" in subprocess.run(
+            [cargo, "-Z" + LAYOUT_FLAG, "-V"], capture_output=True, text=True,
+            env=dict(os.environ, RUSTC_BOOTSTRAP="1")).stderr,
         "compiler": version(rustc, "-vV"),
         "sysroot": subprocess.run([rustc, "--print", "sysroot"],
                                   capture_output=True, text=True).stdout.strip(),
@@ -363,10 +367,10 @@ def inputs(cargo, project, workspace, debug_deps, root, profile="dev", targets=(
     cargo_version = version(cargo, "-V")
     unstable = "nightly" in cargo_version or os.environ.get("RUSTC_BOOTSTRAP") == "1"
     facts = toolchain(cargo, cargo_version, root)
-    listed = facts["layout"]
+    listed = facts["layout"] and not facts["layout_stable"]
     if listed and not unstable:
         raise Unsupported("this Cargo needs nightly for the per-unit layout")
-    if not listed and "nightly" not in cargo_version:
+    if not listed and not facts["layout_stable"] and "nightly" not in cargo_version:
         raise Unsupported("per-unit build layout not available: " + cargo_version)
     flags = ["-Z" + LAYOUT_FLAG] if listed else []
     compiler = facts["compiler"]
@@ -912,13 +916,30 @@ def enforce_quota(root, max_bytes, idle_days=None, since=0, missing_days=1.0):
         else:
             path.unlink(missing_ok=True)
 
+    def in_use(tree, target):
+        """A plain Cargo may be building or testing there, with the tool
+        switched off or from inside a container: it takes none of the tool's
+        locks. If something wrote to the directory within the hour, and
+        after the tool's last command in this worktree ended, it stays."""
+        try:
+            newest = (tree / "ended").stat().st_mtime + 2
+        except OSError:
+            newest = 0
+        newest, ended = 0, newest
+        for path in (target, *target.glob("*"), *target.glob("*/*")):
+            try:
+                newest = max(newest, path.lstat().st_mtime)
+            except OSError:
+                pass
+        return newest > max(ended, time.time() - 3600)
+
     def strip(tree):
         """Empty a private directory but keep the links of its views: units
         this worktree compiled are found through them (see repair_views).
         The worktree's target directory goes too, as `cargo clean` would
         delete it."""
         target = artifacts(tree)
-        if target:
+        if target and not in_use(tree, target):
             shutil.rmtree(target, ignore_errors=True)
         for child in tree.iterdir():
             if child.name != "views":
@@ -1202,6 +1223,7 @@ def pooled(root, project, workspace, cargo, command, refresh, max_bytes, debug_d
                 if free:
                     collect(pool)
             repair_views(root, key_id, pool)
+            (tree / "ended").write_text("")  # see in_use
             using.close()  # eviction needs pools that nobody is using
             report["evicted"] = enforce_quota(root, max_bytes, idle_days, started,
                                               missing_days)
@@ -1223,6 +1245,7 @@ def private(root, project, workspace, cargo, command):
                 [cargo, command[0], "--config",
                  "build.build-dir=" + json.dumps(str(tree / "fallback")), *command[1:]],
                 cwd=project)
+        (tree / "ended").write_text("")
     return {"role": "private", "code": code, "private": str(tree)}
 
 
@@ -1249,6 +1272,8 @@ def run(root, project, command, refresh=False, max_bytes=0, debug_deps="",
                                     "local", "local_fresh", "pool") if k in report}
     entry.update(time=round(started), seconds=round(time.time() - started, 3),
                  command=(command or ["build"])[0], tree=tree_dir(root, workspace).name)
+    if report.get("evicted"):
+        entry["evicted"] = len(report["evicted"])
     if WAITED:  # seconds, by what was waited for
         entry["waited"] = {("worktree" if text == SAME_TREE else "pool"): round(seconds, 3)
                            for text, seconds in WAITED.items()}

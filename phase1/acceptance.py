@@ -20,6 +20,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import skiff_pool  # noqa: E402
 
 TOOL = Path(__file__).resolve().with_name("skiff_pool.py")
+# The checks start the forwarder themselves. One that is switched on or off
+# where this script is started must not reach them.
+for name in ("SKIFF_POOL_OFF", "SKIFF_POOL_ACTIVE", "SKIFF_POOL_ROOT", "SKIFF_POOL_MAX_BYTES",
+             "SKIFF_POOL_INCREMENTAL_IDLE_DAYS", "SKIFF_REAL_CARGO"):
+    os.environ.pop(name, None)
+os.environ["PATH"] = os.pathsep.join(
+    d for d in os.environ.get("PATH", "").split(os.pathsep)
+    if Path(d or ".").resolve() != TOOL.parent / "shim")
+if os.environ.pop("SKIFF_POOL_BOOTSTRAP", None) == "1":
+    os.environ["RUSTC_BOOTSTRAP"] = "1"
 CARGO = os.environ.get("CARGO", "cargo")
 PACKAGE = '[package]\nname="%s"\nversion="0.1.0"\nedition="2021"\n'
 
