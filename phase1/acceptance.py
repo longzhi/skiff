@@ -206,9 +206,23 @@ def main():
           "a failing program is not mistaken for a cold pool", row)
     check(generations(pool) == before, "neither case created a generation")
 
-    row = pool_run(pool, trees[0], "build", "--message-format=short")
+    row = pool_run(pool, trees[0], "build", "--config=build.jobs=1")
     check(row["exit"] == 0 and row["role"] == "private",
           "unsupported arguments fall back to a private build", row)
+    source = (trees[0] / "src/main.rs").read_text()
+    write(trees[0], "src/main.rs", source + "fn unused_by_anyone() {}\n")
+    row = pool_run(pool, trees[0], "build", "--message-format=short", "--locked")
+    short = [line for line in row["stderr"].splitlines() if "unused_by_anyone" in line]
+    check(row["exit"] == 0 and row["role"] == "reader"
+          and len(short) == 1 and short[0].startswith("src/main.rs:")
+          and "-->" not in row["stderr"],
+          "--message-format=short and --locked are pooled, diagnostics in the short form",
+          row)
+    write(trees[0], "src/main.rs", source + "fn unused_by_no_one() {}\n")
+    row = pool_run(pool, trees[0], "run", "--frozen", "--message-format", "human")
+    check(row["exit"] == 0 and row["role"] == "reader" and "-->" in row["stderr"],
+          "and so are --frozen and the usual format", row)
+    write(trees[0], "src/main.rs", source)
 
     row = pool_run(pool, trees[0], "build", extra=["--refresh"], hook="before-switch")
     check(row["exit"] == 9 and before[0] in generations(pool) and len(generations(pool)) == 2,
@@ -478,7 +492,7 @@ def main():
     check(proc.returncode == 0 and '"packages"' in proc.stdout
           and len((pool / "log.jsonl").read_text().splitlines()) == len(lines) + 1,
           "and other subcommands go to the real Cargo untouched", proc.stderr)
-    proc = cargo(trees[0], "build", "--message-format=short")
+    proc = cargo(trees[0], "build", "--config=build.jobs=1")
     last = json.loads((pool / "log.jsonl").read_text().splitlines()[-1])
     check(proc.returncode == 0 and last["role"] == "private" and "reason" in last,
           "and a fallback is logged with its reason", [proc.stderr, last])

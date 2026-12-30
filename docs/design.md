@@ -791,6 +791,17 @@ The second disk condition counts as passed as well, decided on 2026-12-14 on
 these figures: no figure to reach had been set before the measurement. Of the
 gate only the week of daily use is open, which started the same day.
 
+The week of daily use, measured on the host from 2026-12-18 to 2026-12-25
+with the tool at 2df9454: 1,992 invocations in 72 worktrees, 2.91% of them
+fell back to a private build, 94.30% of the external units were not
+compiled. Test results equal plain Cargo's on a copy of project A, compared
+on 2026-12-17 and again on 2026-12-30. The managed total stayed under the
+80 GiB quota by eviction. Two things are open before the condition is
+judged: whether the user cleaned build directories by hand during the week,
+and an error loading a dynamic library that one comparison met on the
+toolchain project A pins (1.91.1), of which only a mention has been seen
+here. The decision is the user's. See `docs/measurements.md`.
+
 Order: the experiment for the first row, then the tool changes it justifies
 (pool per repository, eviction of single units, the `cargo` forwarder, generated
 debugger configuration), then a full acceptance run on the host, then the 12 GiB

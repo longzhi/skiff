@@ -185,10 +185,11 @@ def split_command(command):
             targets.append(value[1])
         else:
             # The tool reads Cargo's JSON messages itself, so it can hand
-            # them on; the formats for people it cannot reproduce.
-            if not value[1].startswith("json"):
+            # them on. Of the formats for people it shows the usual one and
+            # the short one, which Cargo renders into its JSON on request.
+            if not value[1].startswith("json") and value[1] not in ("human", "short"):
                 raise Unsupported("argument not pooled: --message-format=" + value[1])
-            fmt = value[1]
+            fmt = None if value[1] == "human" else value[1]
             del kept[-2 if kept[-2] == "--message-format" else -1:]
     if profile in ("test", "bench") or not profile.replace("-", "").replace("_", "").isalnum():
         raise Unsupported("profile not pooled: " + profile)
@@ -594,7 +595,12 @@ def run_cargo(cargo, flags, policy, command, project, view, target, pool, packag
     # program start must not inherit these directories.
     # The flags follow the subcommand: `cargo clippy` hands on to the Cargo
     # it starts only what comes after its name.
-    cmd = [cargo, command[0], *flags, "--locked", "--message-format=" + (fmt or "json"),
+    own = command[1:command.index("--")] if "--" in command else command[1:]
+    # Cargo refuses an argument it is given twice.
+    locked = [] if {"--locked", "--frozen"} & set(own) else ["--locked"]
+    wire = "json-diagnostic-short" if fmt == "short" else fmt or "json"
+    fmt = None if fmt == "short" else fmt  # shown as text, like the usual one
+    cmd = [cargo, command[0], *flags, *locked, "--message-format=" + wire,
            "--target-dir", str(target),
            "--config", "build.build-dir=" + json.dumps(str(view)),
            *(arg for setting in policy for arg in ("--config", setting)),

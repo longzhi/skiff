@@ -1696,3 +1696,86 @@ The report printed the upper of the two middle waits as the median when
 their number was even (40.1 s where 32.2 s is right). Corrected.
 
 One agent process still holds the 40 GiB quota in its environment.
+
+## The week of daily use, and five days after it (2026-12-30)
+
+Read by Codex on the Mac from the usage log and the pool, Cargo 1.100.1.
+W is the week from the pull of 2df9454 (Unix time 1797599595, seven days);
+X is the five days after it. 7ab8cc9, pulled at the start of X, changed the
+report only.
+
+| | W | X |
+| --- | --- | --- |
+| Invocations | 1,992 | 71 |
+| Worktrees | 72 | 15 |
+| reader | 91.57% | 63.38% |
+| writer | 5.52% | 33.80% |
+| private (fallback) | 2.91% | 2.82% |
+| External units not compiled | 94.30% | 67.41% |
+| Waits for the pool: number, longest | 3, 46.2 s | 3, 5.0 s |
+| Waits for the worktree: number, longest | 16, 752.5 s | 6, 46.1 s |
+| Invocations that evicted, things evicted | 91, 197 | 3, 8 |
+
+None of the 15 worktrees of X was seen in W, and four of its seven pools
+were new. That this explains the lower reuse in X is assumed; the tool's
+build logic did not change between the two.
+
+The 60 fallbacks:
+
+- 41: `--message-format=short`, which the tool did not pool.
+- 5: the tool added `--locked` to a command that had it already, and Cargo
+  refuses an argument given twice. Reproduced on Linux with Cargo 1.97 and
+  1.100.1. The private build that followed succeeded.
+- 14: wrong arguments or a test target that does not exist; they failed in
+  the private build too.
+
+Both tool causes are removed: `--locked` is added only where the command has
+neither it nor `--frozen`, and `--message-format=short` and `human` are
+pooled, the short form rendered by Cargo into its JSON messages. The
+acceptance script has 86 checks now: 86 of 86 on Linux with Cargo 1.97; on
+1.100.1 all pass but the ones skipped as before. Not yet run on the host.
+
+One wait was longer than five minutes: 752 s for the worktree, a `test`
+behind another command in the same worktree. Known limit.
+
+Eviction: of the first invocations of each worktree in the 24 hours after
+an eviction, 62 in W could be compared with at least three earlier runs of
+the same command; one, a `clippy`, compiled 112 external units where it
+usually compiled none and took 12.7 s longer. The log does not say which
+units were evicted, so cause is not shown.
+
+Correctness, copy of project A in `/tmp`, new pool, `cargo test
+--no-fail-fast`: 1,097 passed, 0 failed, 84 ignored with a cold pool
+(writer), with the warm pool (reader, 372 of 372 external units reused) and
+with plain Cargo; same test names. The default pool was not used for this:
+a run through it writes there, which the task forbade. An earlier
+comparison is said to have met an error loading a dynamic library on the
+toolchain the project pins (1.91.1); its report has not been seen here and
+it is not known whether the tool had a part in it.
+
+Switched off: in X, 32 shell commands of agents set `SKIFF_POOL_OFF=1`, in
+release and cross-platform build scripts; how many Cargo builds that was,
+and why, is not known. In W one direct call of the real Cargo was found.
+
+### Where the private directories' space is
+
+Pool root 68.2 GiB: pools 8.6 GiB, private 59.6 GiB; managed total 71.9 GiB
+under the 80 GiB quota. Of the private space 92.8% is local build output,
+and two worktrees hold 86% of it.
+
+An assumption made on 2026-12-23 from reading the code is overturned: that
+a busy worktree collects old views (one per lockfile and kind of build) that
+nothing evicts. Both large worktrees have exactly one view. They are large
+in themselves:
+
+- The largest, 41.5 GiB, the main checkout of project B: 723 integration
+  test programs (355 test sources, each built for debug, 74.7 MiB on
+  average, and for release, 22.6 MiB), 34.0 GiB; with their object files
+  37.1 GiB, 89% of the worktree. Files with equal content: 12 MiB. Equal
+  64 KiB blocks among the test programs: 0.35%.
+- The second, 9.2 GiB: spread over test programs, object files and
+  libraries.
+
+Plain Cargo writes the same programs into the worktree's target directory;
+the tool neither adds to this nor takes from it. Nothing was deleted to
+check what could be recovered.
