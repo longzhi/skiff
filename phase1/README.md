@@ -131,7 +131,7 @@ numbers are in "The phase 1 pool tool on the host and on Linux" in
 - Root is refused and gets a plain build: the pool is protected by file
   permissions. In a container, run as an ordinary user.
 - An explicit `--config` on the command line goes to the private fallback, as
-  does a `--message-format` other than the JSON ones.
+  does a `--message-format` other than `human`, `short` and the JSON ones.
 - Eviction of units waits until no invocation is using the pool.
 - Each debug choice has its own private build directory per worktree, so
   switching recompiles local packages once, and a choice stays on disk until
